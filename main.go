@@ -604,18 +604,25 @@ func main() {
 	var key wgtypes.Key
 	// if generateAndSaveKeyTo is provided, generate a private key and save it to the file. if the file already exists, load the key from the file
 	if generateAndSaveKeyTo != "" {
-		if _, err := os.Stat(generateAndSaveKeyTo); os.IsNotExist(err) {
+		if info, err := os.Stat(generateAndSaveKeyTo); os.IsNotExist(err) {
 			// generate a new private key
 			key, err = wgtypes.GeneratePrivateKey()
 			if err != nil {
 				logger.Fatal("Failed to generate private key: %v", err)
 			}
-			// save the key to the file
-			err = os.WriteFile(generateAndSaveKeyTo, []byte(key.String()), 0644)
+			// save the key to the file, readable by its owner only
+			err = os.WriteFile(generateAndSaveKeyTo, []byte(key.String()), 0600)
 			if err != nil {
 				logger.Fatal("Failed to save private key: %v", err)
 			}
 		} else {
+			// Keys saved by earlier versions are world-readable (0644). A key on a
+			// read-only mount keeps its mode.
+			if err == nil && info.Mode().Perm()&0o077 != 0 {
+				if err := os.Chmod(generateAndSaveKeyTo, 0600); err != nil {
+					logger.Warn("Could not restrict the permissions of %s: %v", generateAndSaveKeyTo, err)
+				}
+			}
 			keyData, err := os.ReadFile(generateAndSaveKeyTo)
 			if err != nil {
 				logger.Fatal("Failed to read private key: %v", err)
