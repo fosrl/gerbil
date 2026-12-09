@@ -60,6 +60,7 @@ var (
 	proxyMappingActive         observability.UpDownCounter
 	relayUDPConnectionsActive  observability.UpDownCounter
 	sessionRebuiltTotal        observability.Counter
+	handshakeInitiationsTotal  observability.Counter
 	commPatternActive          observability.UpDownCounter
 	proxyCleanupRemovedTotal   observability.Counter
 	proxyConnectionErrorsTotal observability.Counter
@@ -350,6 +351,11 @@ func createInstruments() error {
 	}
 	sessionRebuiltTotal, err = newCounter("gerbil_session_rebuilt_total",
 		"Count of sessions rebuilt from communication patterns", "ifname")
+	if err != nil {
+		return err
+	}
+	handshakeInitiationsTotal, err = newCounter("gerbil_relay_handshake_initiations_total",
+		"Count of relayed WireGuard handshake initiations, by whether mac1 picked the destination (matched) or it went to every destination of the mapping (broadcast)", "ifname", "route")
 	if err != nil {
 		return err
 	}
@@ -722,6 +728,16 @@ func RecordUDPConnection(ifname string, delta int64) {
 		return
 	}
 	relayUDPConnectionsActive.Add(context.Background(), delta, observability.Labels{"ifname": ifname})
+}
+
+// RecordHandshakeInitiation counts a relayed handshake initiation. route is
+// "matched" when mac1 identified its destination, "broadcast" when it was sent
+// to every destination of the mapping.
+func RecordHandshakeInitiation(ifname, route string) {
+	if handshakeInitiationsTotal == nil {
+		return
+	}
+	handshakeInitiationsTotal.Add(context.Background(), 1, observability.Labels{"ifname": ifname, "route": route})
 }
 
 func RecordSessionRebuilt(ifname string) {

@@ -66,6 +66,13 @@ type ProxyMapping struct {
 type PeerDestination struct {
 	DestinationIP   string `json:"destinationIP"`
 	DestinationPort int    `json:"destinationPort"`
+	// PublicKey is the WireGuard public key the destination answers
+	// handshakes with, if the server sent one. Handshake initiations are
+	// routed to the destination whose key their mac1 matches (see mac1.go).
+	// Servers that don't send it get the old behaviour.
+	PublicKey string `json:"publicKey,omitempty"`
+
+	mac1 *mac1Key // derived from PublicKey by withMAC1Keys
 }
 
 type DestinationConn struct {
@@ -668,6 +675,7 @@ func (s *UDPProxyServer) fetchInitialMappings() error {
 				return fmt.Errorf("failed to decode mapping %q: %v", mapKey, err)
 			}
 			mapping.LastUsed = now
+			mapping.Destinations = withMAC1Keys(mapping.Destinations)
 			s.proxyMappings.Store(mapKey, mapping)
 			count++
 		}
@@ -776,10 +784,17 @@ func (s *UDPProxyServer) handleWireGuardPacket(packet []byte, remoteAddr *net.UD
 	// Handle different WireGuard message types
 	switch messageType {
 	case WireGuardMessageTypeHandshakeInitiation:
-		// Initial handshake: forward to all peers
-		logger.Debug("Forwarding handshake initiation from %s (sender index: %d) to peers %v", remoteAddr, senderIndex, proxyMapping.Destinations)
+		// Forward to the destination the initiation is for, if its mac1
+		// says which (see mac1.go), otherwise to every destination.
+		dests, matched := initiationDestinations(packet, proxyMapping.Destinations)
+		if matched {
+			metrics.RecordHandshakeInitiation(relayIfname, "matched")
+		} else {
+			metrics.RecordHandshakeInitiation(relayIfname, "broadcast")
+		}
+		logger.Debug("Forwarding handshake initiation from %s (sender index: %d) to peers %v", remoteAddr, senderIndex, dests)
 
-		for _, dest := range proxyMapping.Destinations {
+		for _, dest := range dests {
 			destAddr, err := s.getCachedAddr(dest.DestinationIP, dest.DestinationPort)
 			if err != nil {
 				logger.Error("Failed to resolve destination address: %v", err)
@@ -1116,6 +1131,15 @@ func (s *UDPProxyServer) cleanupIdleSessions() {
 				}
 				return true
 			})
+			// The receiver index is the transport data fast path's view of
+			// the same sessions. Every handshake (WireGuard rekeys every two
+			// minutes) adds an entry, and nothing else removes them.
+			s.sessionsByReceiverIndex.Range(func(key, value interface{}) bool {
+				if now.Sub(value.(*WireGuardSession).GetLastSeen()) > 15*time.Minute {
+					s.sessionsByReceiverIndex.Delete(key)
+				}
+				return true
+			})
 			metrics.RecordProxyIdleCleanupDuration(relayIfname, "session", time.Since(cleanupStart).Seconds())
 		case <-s.ctx.Done():
 			return
@@ -1193,6 +1217,7 @@ func (s *UDPProxyServer) notifyServer(endpoint ClientEndpoint) {
 	key := net.JoinHostPort(endpoint.IP, strconv.Itoa(endpoint.Port))
 	logger.Debug("About to store proxy mapping with key: %s (from endpoint IP=%s, Port=%d)", key, endpoint.IP, endpoint.Port)
 	mapping.LastUsed = time.Now()
+	mapping.Destinations = withMAC1Keys(mapping.Destinations)
 	if _, existed := s.proxyMappings.Load(key); existed {
 		metrics.RecordProxyMappingUpdate(relayIfname)
 	} else {
@@ -1207,7 +1232,7 @@ func (s *UDPProxyServer) notifyServer(endpoint ClientEndpoint) {
 func (s *UDPProxyServer) UpdateProxyMapping(sourceIP string, sourcePort int, destinations []PeerDestination) {
 	key := net.JoinHostPort(sourceIP, strconv.Itoa(sourcePort))
 	mapping := ProxyMapping{
-		Destinations: destinations,
+		Destinations: withMAC1Keys(destinations),
 		LastUsed:     time.Now(),
 	}
 	if _, existed := s.proxyMappings.Load(key); existed {
@@ -1355,6 +1380,7 @@ func containsIP(connectionKey, ip string) bool {
 // Returns the number of mappings that were updated
 func (s *UDPProxyServer) UpdateDestinationInMappings(oldDest, newDest PeerDestination) int {
 	updatedCount := 0
+	newDest = withMAC1Keys([]PeerDestination{newDest})[0]
 
 	s.proxyMappings.Range(func(key, value interface{}) bool {
 		keyStr := key.(string)
@@ -1364,8 +1390,17 @@ func (s *UDPProxyServer) UpdateDestinationInMappings(oldDest, newDest PeerDestin
 		// Check each destination in the mapping
 		for i, dest := range mapping.Destinations {
 			if dest.DestinationIP == oldDest.DestinationIP && dest.DestinationPort == oldDest.DestinationPort {
-				// Update this destination
-				mapping.Destinations[i] = newDest
+				if !updated {
+					// Packet workers may be reading the stored slice right
+					// now, so change a copy.
+					mapping.Destinations = append([]PeerDestination(nil), mapping.Destinations...)
+				}
+				replacement := newDest
+				if replacement.PublicKey == "" {
+					// The site moved, it didn't change keys.
+					replacement.PublicKey, replacement.mac1 = dest.PublicKey, dest.mac1
+				}
+				mapping.Destinations[i] = replacement
 				updated = true
 				logger.Debug("Updated destination in mapping %s: %s:%d -> %s:%d",
 					keyStr, oldDest.DestinationIP, oldDest.DestinationPort,
