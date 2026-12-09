@@ -19,13 +19,30 @@ import (
 // initiation is for, without any private key. Destinations that come with a
 // publicKey are matched this way; an initiation that matches none of them
 // still goes to every destination, as before.
+//
+// Handshake responses carry a mac1 too, keyed by the initiator's public key,
+// so a client's response to an initiation a site started is matched the same
+// way when the relay hasn't seen that initiation.
 const (
 	wgLabelMAC1               = "mac1----"
 	wgHandshakeInitiationSize = 148
-	// wgInitiationMAC1Offset is where mac1 starts: it covers every byte
-	// before it.
+	wgHandshakeResponseSize   = 92
+	// mac1 covers every byte before it.
 	wgInitiationMAC1Offset = 116
+	wgResponseMAC1Offset   = 60
 )
+
+// mac1Offset returns where mac1 starts in a handshake message, or false if
+// packet isn't a whole initiation or response.
+func mac1Offset(packet []byte) (int, bool) {
+	switch {
+	case len(packet) == wgHandshakeInitiationSize && packet[0] == WireGuardMessageTypeHandshakeInitiation:
+		return wgInitiationMAC1Offset, true
+	case len(packet) == wgHandshakeResponseSize && packet[0] == WireGuardMessageTypeHandshakeResponse:
+		return wgResponseMAC1Offset, true
+	}
+	return 0, false
+}
 
 // mac1Key is BLAKE2s-256("mac1----" || responder public key), the key the
 // responder uses to check mac1.
@@ -45,14 +62,14 @@ func newMAC1Key(publicKey string) (*mac1Key, bool) {
 	return &k, true
 }
 
-// matches reports whether initiation's mac1 was made for the responder this
-// key belongs to. initiation must be a full handshake initiation.
-func (k *mac1Key) matches(initiation []byte) bool {
+// matches reports whether the mac1 at offset in msg was made for the peer
+// this key belongs to.
+func (k *mac1Key) matches(msg []byte, offset int) bool {
 	mac, _ := blake2s.New128(k[:])
-	mac.Write(initiation[:wgInitiationMAC1Offset])
+	mac.Write(msg[:offset])
 	var sum [blake2s.Size128]byte
 	mac.Sum(sum[:0])
-	return subtle.ConstantTimeCompare(sum[:], initiation[wgInitiationMAC1Offset:wgInitiationMAC1Offset+blake2s.Size128]) == 1
+	return subtle.ConstantTimeCompare(sum[:], msg[offset:offset+blake2s.Size128]) == 1
 }
 
 // withMAC1Keys fills in the mac1 key of each destination that has a public
@@ -70,16 +87,17 @@ func withMAC1Keys(dests []PeerDestination) []PeerDestination {
 	return dests
 }
 
-// initiationDestinations returns the destinations a handshake initiation is
-// for: those whose public key its mac1 was made with, or every destination if
-// none match (no keys known, or a key that has changed since the mapping was
-// sent).
-func initiationDestinations(initiation []byte, dests []PeerDestination) (matched []PeerDestination, ok bool) {
-	if len(initiation) != wgHandshakeInitiationSize {
+// handshakeDestinations returns the destinations a handshake initiation or
+// response is for: those whose public key its mac1 was made with, or every
+// destination if none match (no keys known, or a key that has changed since
+// the mapping was sent).
+func handshakeDestinations(msg []byte, dests []PeerDestination) (matched []PeerDestination, ok bool) {
+	offset, ok := mac1Offset(msg)
+	if !ok {
 		return dests, false
 	}
 	for _, d := range dests {
-		if d.mac1 != nil && d.mac1.matches(initiation) {
+		if d.mac1 != nil && d.mac1.matches(msg, offset) {
 			matched = append(matched, d)
 		}
 	}

@@ -71,7 +71,7 @@ func randomDestinations(t *testing.T, n int) []PeerDestination {
 	return dests
 }
 
-func TestInitiationDestinationsPicksResponder(t *testing.T) {
+func TestHandshakeDestinationsPicksResponder(t *testing.T) {
 	responderKey, _ := wgtypes.GeneratePrivateKey()
 	responder := responderKey.PublicKey()
 	initiation := realInitiation(t, responder)
@@ -81,13 +81,13 @@ func TestInitiationDestinationsPicksResponder(t *testing.T) {
 	dests = append(dests, PeerDestination{DestinationIP: "100.89.9.9", DestinationPort: 1}) // no key
 	withMAC1Keys(dests)
 
-	got, matched := initiationDestinations(initiation, dests)
+	got, matched := handshakeDestinations(initiation, dests)
 	if !matched || len(got) != 1 || got[0].DestinationPort != dests[417].DestinationPort {
-		t.Fatalf("initiationDestinations = %v (matched %v), want only destination 417", got, matched)
+		t.Fatalf("handshakeDestinations = %v (matched %v), want only destination 417", got, matched)
 	}
 }
 
-func TestInitiationDestinationsFallsBackToAll(t *testing.T) {
+func TestHandshakeDestinationsFallsBackToAll(t *testing.T) {
 	responderKey, _ := wgtypes.GeneratePrivateKey()
 	initiation := realInitiation(t, responderKey.PublicKey())
 
@@ -98,7 +98,7 @@ func TestInitiationDestinationsFallsBackToAll(t *testing.T) {
 		"responder unkeyed": append(withMAC1Keys(randomDestinations(t, 5)), PeerDestination{DestinationIP: "100.89.0.9", DestinationPort: 9}),
 	}
 	for name, dests := range tests {
-		got, matched := initiationDestinations(initiation, dests)
+		got, matched := handshakeDestinations(initiation, dests)
 		if matched || len(got) != len(dests) {
 			t.Errorf("%s: got %d destinations (matched %v), want all %d", name, len(got), matched, len(dests))
 		}
@@ -106,7 +106,7 @@ func TestInitiationDestinationsFallsBackToAll(t *testing.T) {
 
 	// Anything that isn't a full initiation can't be checked.
 	dests := withMAC1Keys(randomDestinations(t, 3))
-	if got, matched := initiationDestinations(initiation[:100], dests); matched || len(got) != 3 {
+	if got, matched := handshakeDestinations(initiation[:100], dests); matched || len(got) != 3 {
 		t.Errorf("short packet: got %d destinations (matched %v), want all 3", len(got), matched)
 	}
 }
@@ -180,13 +180,13 @@ func TestUpdateDestinationKeepsKey(t *testing.T) {
 	old := PeerDestination{DestinationIP: "100.89.0.1", DestinationPort: 1000, PublicKey: siteKey.PublicKey().String()}
 	s.UpdateProxyMapping("203.0.113.1", 5000, []PeerDestination{old})
 	stored, _ := s.proxyMappings.Load("203.0.113.1:5000")
-	before := stored.(ProxyMapping).Destinations
+	before := stored.(*proxyMappingEntry).mapping.Destinations
 
 	// An older server moves the site without sending its key.
 	s.UpdateDestinationInMappings(old, PeerDestination{DestinationIP: "100.89.0.2", DestinationPort: 2000})
 
 	stored, _ = s.proxyMappings.Load("203.0.113.1:5000")
-	got := stored.(ProxyMapping).Destinations[0]
+	got := stored.(*proxyMappingEntry).mapping.Destinations[0]
 	if got.DestinationIP != "100.89.0.2" || got.PublicKey != old.PublicKey || got.mac1 == nil {
 		t.Fatalf("moved destination = %+v, want the new address with the old key", got)
 	}
@@ -197,7 +197,7 @@ func TestUpdateDestinationKeepsKey(t *testing.T) {
 
 // One initiation against a client with 750 keyed sites on the exit node, the
 // size of the mapping that prompted this.
-func BenchmarkInitiationDestinations750(b *testing.B) {
+func BenchmarkHandshakeDestinations750(b *testing.B) {
 	t := &testing.T{}
 	responderKey, _ := wgtypes.GeneratePrivateKey()
 	initiation := realInitiation(t, responderKey.PublicKey())
@@ -206,7 +206,7 @@ func BenchmarkInitiationDestinations750(b *testing.B) {
 	withMAC1Keys(dests)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, ok := initiationDestinations(initiation, dests); !ok {
+		if _, ok := handshakeDestinations(initiation, dests); !ok {
 			b.Fatal("no match")
 		}
 	}
