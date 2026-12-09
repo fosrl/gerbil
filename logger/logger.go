@@ -37,10 +37,9 @@ func Init() *Logger {
 
 // GetLogger returns the default logger instance
 func GetLogger() *Logger {
-	if defaultLogger == nil {
-		Init()
-	}
-	return defaultLogger
+	// Through once, so goroutines that log before Init has run don't race
+	// on defaultLogger.
+	return Init()
 }
 
 // SetLevel sets the minimum logging level
