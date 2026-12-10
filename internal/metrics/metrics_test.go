@@ -162,6 +162,7 @@ func TestRecordRelay(t *testing.T) {
 	metrics.RecordProxyMapping("relay", 1)
 	metrics.RecordSession("relay", 1)
 	metrics.RecordSessionRebuilt("relay")
+	metrics.RecordHandshakeInitiation("relay", "matched")
 	metrics.RecordCommPattern("relay", 1)
 	metrics.RecordProxyCleanupRemoved("relay", "session", 2)
 	metrics.RecordProxyConnectionError("relay", "dial_udp")

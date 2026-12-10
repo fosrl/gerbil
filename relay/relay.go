@@ -63,9 +63,35 @@ type ProxyMapping struct {
 	LastUsed     time.Time         `json:"-"` // Not serialized, used for cleanup
 }
 
+// proxyMappingEntry is what proxyMappings holds. The mapping is never changed
+// once stored (an update stores a new entry), and lastUsed is updated in
+// place, so the packet path doesn't write to the map. It used to store the
+// mapping back on every packet, which could put back a mapping that a
+// concurrent update had just replaced.
+type proxyMappingEntry struct {
+	mapping  ProxyMapping
+	lastUsed atomic.Int64 // unix nanoseconds
+}
+
+func newProxyMappingEntry(m ProxyMapping) *proxyMappingEntry {
+	if m.LastUsed.IsZero() {
+		m.LastUsed = time.Now()
+	}
+	e := &proxyMappingEntry{mapping: m}
+	e.lastUsed.Store(m.LastUsed.UnixNano())
+	return e
+}
+
 type PeerDestination struct {
 	DestinationIP   string `json:"destinationIP"`
 	DestinationPort int    `json:"destinationPort"`
+	// PublicKey is the WireGuard public key the destination answers
+	// handshakes with, if the server sent one. Handshake initiations are
+	// routed to the destination whose key their mac1 matches (see mac1.go).
+	// Servers that don't send it get the old behaviour.
+	PublicKey string `json:"publicKey,omitempty"`
+
+	mac1 *mac1Key // derived from PublicKey by withMAC1Keys
 }
 
 type DestinationConn struct {
@@ -103,7 +129,15 @@ type WireGuardSession struct {
 	SenderIndex   uint32
 	DestAddr      *net.UDPAddr
 	LastSeen      time.Time
+	// pending marks an index learned from an initiation a destination sent,
+	// which the client hasn't answered yet. Destinations retry unanswered
+	// initiations every few seconds with a new index, so these expire sooner.
+	pending bool
 }
+
+// pendingSessionTTL is how long an unanswered destination initiation's index
+// is kept. A handshake attempt is abandoned after 90 seconds.
+const pendingSessionTTL = 2 * time.Minute
 
 // GetSenderIndex returns the SenderIndex in a thread-safe manner
 func (s *WireGuardSession) GetSenderIndex() uint32 {
@@ -133,8 +167,26 @@ func (s *WireGuardSession) UpdateLastSeen() {
 	s.LastSeen = time.Now()
 }
 
+// confirm marks a pending session as answered by the client.
+func (s *WireGuardSession) confirm() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending = false
+	s.LastSeen = time.Now()
+}
+
+func (s *WireGuardSession) expired(now time.Time) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	idle := now.Sub(s.LastSeen)
+	return idle > 15*time.Minute || (s.pending && idle > pendingSessionTTL)
+}
+
 // Type for tracking bidirectional communication patterns to rebuild sessions
 type CommunicationPattern struct {
+	// mu guards the fields below: packet workers update a pattern
+	// concurrently.
+	mu             sync.Mutex
 	FromClient     *net.UDPAddr // The client address
 	ToDestination  *net.UDPAddr // The destination address
 	ClientIndex    uint32       // The receiver index seen from client
@@ -510,7 +562,6 @@ func (s *UDPProxyServer) packetWorker() {
 					// Endpoint unchanged and cache still fresh - skip the HTTP call.
 					logger.Debug("Endpoint unchanged for %s, skipping notification", cacheKey)
 					metrics.RecordHolePunchEvent(relayIfname, "deduplicated")
-					s.clearSessionsForIP(endpoint.IP)
 					metrics.RecordHolePunchEvent(relayIfname, "success")
 					bufferPool.Put(packet.data[:1500])
 					continue
@@ -534,7 +585,6 @@ func (s *UDPProxyServer) packetWorker() {
 					logger.Warn("Notification queue full (%d queued), dropping hole punch notifications; the server may be slow or unreachable", len(s.notifyChan))
 				}
 			}
-			s.clearSessionsForIP(endpoint.IP) // Clear sessions for this IP to allow re-establishment
 			metrics.RecordHolePunchEvent(relayIfname, "success")
 		}
 		// Return the buffer to the pool for reuse.
@@ -668,7 +718,8 @@ func (s *UDPProxyServer) fetchInitialMappings() error {
 				return fmt.Errorf("failed to decode mapping %q: %v", mapKey, err)
 			}
 			mapping.LastUsed = now
-			s.proxyMappings.Store(mapKey, mapping)
+			mapping.Destinations = withMAC1Keys(mapping.Destinations)
+			s.proxyMappings.Store(mapKey, newProxyMappingEntry(mapping))
 			count++
 		}
 
@@ -700,8 +751,8 @@ func extractWireGuardIndices(packet []byte) (uint32, uint32, bool) {
 		senderIndex := binary.LittleEndian.Uint32(packet[4:8])
 		receiverIndex := binary.LittleEndian.Uint32(packet[8:12])
 		return receiverIndex, senderIndex, true
-	} else if messageType == WireGuardMessageTypeTransportData {
-		// Transport data: extract receiver index at offset 4
+	} else if messageType == WireGuardMessageTypeTransportData || messageType == WireGuardMessageTypeCookieReply {
+		// Transport data and cookie replies: receiver index at offset 4
 		receiverIndex := binary.LittleEndian.Uint32(packet[4:8])
 		return receiverIndex, 0, true
 	}
@@ -768,18 +819,24 @@ func (s *UDPProxyServer) handleWireGuardPacket(packet []byte, remoteAddr *net.UD
 		return
 	}
 
-	proxyMapping := mappingObj.(ProxyMapping)
-	// Update the last used timestamp and store it back
-	proxyMapping.LastUsed = time.Now()
-	s.proxyMappings.Store(key, proxyMapping)
+	entry := mappingObj.(*proxyMappingEntry)
+	entry.lastUsed.Store(time.Now().UnixNano())
+	proxyMapping := entry.mapping
 
 	// Handle different WireGuard message types
 	switch messageType {
 	case WireGuardMessageTypeHandshakeInitiation:
-		// Initial handshake: forward to all peers
-		logger.Debug("Forwarding handshake initiation from %s (sender index: %d) to peers %v", remoteAddr, senderIndex, proxyMapping.Destinations)
+		// Forward to the destination the initiation is for, if its mac1
+		// says which (see mac1.go), otherwise to every destination.
+		dests, matched := handshakeDestinations(packet, proxyMapping.Destinations)
+		if matched {
+			metrics.RecordHandshakeInitiation(relayIfname, "matched")
+		} else {
+			metrics.RecordHandshakeInitiation(relayIfname, "broadcast")
+		}
+		logger.Debug("Forwarding handshake initiation from %s (sender index: %d) to peers %v", remoteAddr, senderIndex, dests)
 
-		for _, dest := range proxyMapping.Destinations {
+		for _, dest := range dests {
 			destAddr, err := s.getCachedAddr(dest.DestinationIP, dest.DestinationPort)
 			if err != nil {
 				logger.Error("Failed to resolve destination address: %v", err)
@@ -803,50 +860,49 @@ func (s *UDPProxyServer) handleWireGuardPacket(packet []byte, remoteAddr *net.UD
 		}
 
 	case WireGuardMessageTypeHandshakeResponse:
-		// Received handshake response: establish session mapping
+		// The client is answering an initiation a destination sent.
+		// receiverIndex is the index that destination chose: the client's
+		// data will carry it too.
 		logger.Debug("Received handshake response with receiver index %d and sender index %d from %s",
 			receiverIndex, senderIndex, remoteAddr)
 
-		// Create a session key for the peer that sent the initial handshake
-		sessionKey := fmt.Sprintf("%d:%d", receiverIndex, senderIndex)
+		destAddr := s.destinationForIndex(receiverIndex)
+		if destAddr == nil {
+			// The relay didn't see the initiation (it was sent before a
+			// restart, say): fall back to mac1, then to every destination.
+			dests, _ := handshakeDestinations(packet, proxyMapping.Destinations)
+			if len(dests) == 1 {
+				destAddr, _ = s.getCachedAddr(dests[0].DestinationIP, dests[0].DestinationPort)
+			}
+			if destAddr == nil {
+				s.forwardToAll(packet, remoteAddr, dests)
+				return
+			}
+		}
 
-		// Store the session information
 		session := &WireGuardSession{
-			ReceiverIndex: receiverIndex,
-			SenderIndex:   senderIndex,
-			DestAddr:      remoteAddr,
+			ReceiverIndex: senderIndex,
+			SenderIndex:   receiverIndex,
+			DestAddr:      destAddr,
 			LastSeen:      time.Now(),
 		}
+		sessionKey := fmt.Sprintf("%d:%d", receiverIndex, senderIndex)
 		if _, loaded := s.wgSessions.LoadOrStore(sessionKey, session); loaded {
 			s.wgSessions.Store(sessionKey, session)
 		} else {
 			metrics.RecordSession(relayIfname, 1)
 		}
-		// Also index by sender index for O(1) lookup in transport data path
-		s.sessionsByReceiverIndex.Store(senderIndex, session)
+		s.sessionsByReceiverIndex.Store(receiverIndex, session)
+		s.forwardTo(packet, remoteAddr, destAddr)
 
-		// Forward the response to the original sender
-		for _, dest := range proxyMapping.Destinations {
-			destAddr, err := s.getCachedAddr(dest.DestinationIP, dest.DestinationPort)
-			if err != nil {
-				logger.Error("Failed to resolve destination address: %v", err)
-				continue
-			}
-
-			conn, err := s.getOrCreateConnection(destAddr, remoteAddr)
-			if err != nil {
-				logger.Error("Failed to get/create connection: %v", err)
-				continue
-			}
-
-			_, err = conn.Write(packet)
-			if err != nil {
-				logger.Error("Failed to forward handshake response: %v", err)
-				metrics.RecordProxyConnectionError(relayIfname, "write_udp")
-				continue
-			}
-			metrics.RecordUDPPacket(relayIfname, "wireguard", "out")
-			metrics.RecordUDPPacketSize(relayIfname, "wireguard", float64(len(packet)))
+	case WireGuardMessageTypeCookieReply:
+		// The client is under load and answering a destination's handshake
+		// message with a cookie; receiverIndex is that message's sender
+		// index.
+		if destAddr := s.destinationForIndex(receiverIndex); destAddr != nil {
+			s.forwardTo(packet, remoteAddr, destAddr)
+		} else {
+			s.forwardToAll(packet, remoteAddr, proxyMapping.Destinations)
 		}
 
 	case WireGuardMessageTypeTransportData:
@@ -871,9 +927,8 @@ func (s *UDPProxyServer) handleWireGuardPacket(packet []byte, remoteAddr *net.UD
 				return
 			}
 
-			// Track communication pattern for session rebuilding
-			s.trackCommunicationPattern(remoteAddr, destAddr, receiverIndex, true)
-
+			// The session is known, so there is nothing to rebuild: this
+			// used to track a communication pattern for every packet.
 			_, err = conn.Write(packet)
 			if err != nil {
 				logger.Debug("Failed to forward transport data: %v", err)
@@ -913,32 +968,48 @@ func (s *UDPProxyServer) handleWireGuardPacket(packet []byte, remoteAddr *net.UD
 		}
 
 	default:
-		// Other packet types (like cookie reply)
 		logger.Debug("Forwarding WireGuard packet type %d from %s", messageType, remoteAddr)
+		s.forwardToAll(packet, remoteAddr, proxyMapping.Destinations)
+	}
+}
 
-		// Forward to all peers
-		for _, dest := range proxyMapping.Destinations {
-			destAddr, err := s.getCachedAddr(dest.DestinationIP, dest.DestinationPort)
-			if err != nil {
-				logger.Error("Failed to resolve destination address: %v", err)
-				continue
-			}
+// destinationForIndex returns the destination that chose a WireGuard index,
+// if the relay has seen it, and marks a pending index as answered.
+func (s *UDPProxyServer) destinationForIndex(index uint32) *net.UDPAddr {
+	obj, ok := s.sessionsByReceiverIndex.Load(index)
+	if !ok {
+		return nil
+	}
+	session := obj.(*WireGuardSession)
+	session.confirm()
+	return session.GetDestAddr()
+}
 
-			conn, err := s.getOrCreateConnection(destAddr, remoteAddr)
-			if err != nil {
-				logger.Error("Failed to get/create connection: %v", err)
-				continue
-			}
+// forwardTo sends a packet from the client at remoteAddr to one destination.
+func (s *UDPProxyServer) forwardTo(packet []byte, remoteAddr, destAddr *net.UDPAddr) {
+	conn, err := s.getOrCreateConnection(destAddr, remoteAddr)
+	if err != nil {
+		logger.Error("Failed to get/create connection: %v", err)
+		return
+	}
+	if _, err := conn.Write(packet); err != nil {
+		logger.Debug("Failed to forward WireGuard packet type %d to %s: %v", packet[0], destAddr, err)
+		metrics.RecordProxyConnectionError(relayIfname, "write_udp")
+		return
+	}
+	metrics.RecordUDPPacket(relayIfname, "wireguard", "out")
+	metrics.RecordUDPPacketSize(relayIfname, "wireguard", float64(len(packet)))
+}
 
-			_, err = conn.Write(packet)
-			if err != nil {
-				logger.Error("Failed to forward WireGuard packet: %v", err)
-				metrics.RecordProxyConnectionError(relayIfname, "write_udp")
-				continue
-			}
-			metrics.RecordUDPPacket(relayIfname, "wireguard", "out")
-			metrics.RecordUDPPacketSize(relayIfname, "wireguard", float64(len(packet)))
+// forwardToAll sends a packet from the client at remoteAddr to each of dests.
+func (s *UDPProxyServer) forwardToAll(packet []byte, remoteAddr *net.UDPAddr, dests []PeerDestination) {
+	for _, dest := range dests {
+		destAddr, err := s.getCachedAddr(dest.DestinationIP, dest.DestinationPort)
+		if err != nil {
+			logger.Error("Failed to resolve destination address: %v", err)
+			continue
 		}
+		s.forwardTo(packet, remoteAddr, destAddr)
 	}
 }
 
@@ -1025,7 +1096,18 @@ func (s *UDPProxyServer) handleResponses(conn *net.UDPConn, destAddr *net.UDPAdd
 		// Process the response to track sessions if it's a WireGuard packet
 		if n > 0 && buffer[0] >= 1 && buffer[0] <= 4 {
 			receiverIndex, senderIndex, ok := extractWireGuardIndices(buffer[:n])
-			if ok && buffer[0] == WireGuardMessageTypeHandshakeResponse {
+			if ok && buffer[0] == WireGuardMessageTypeHandshakeInitiation {
+				// The destination is starting a handshake with the client.
+				// The client's response and data will carry senderIndex as
+				// their receiver index: remember where it came from so they
+				// come back here instead of going to every destination.
+				s.sessionsByReceiverIndex.Store(senderIndex, &WireGuardSession{
+					SenderIndex: senderIndex,
+					DestAddr:    destAddr,
+					LastSeen:    time.Now(),
+					pending:     true,
+				})
+			} else if ok && buffer[0] == WireGuardMessageTypeHandshakeResponse {
 				// Store the session mapping for the handshake response
 				sessionKey := fmt.Sprintf("%d:%d", senderIndex, receiverIndex)
 				session := &WireGuardSession{
@@ -1116,6 +1198,15 @@ func (s *UDPProxyServer) cleanupIdleSessions() {
 				}
 				return true
 			})
+			// The receiver index is the transport data fast path's view of
+			// the same sessions. Every handshake (WireGuard rekeys every two
+			// minutes) adds an entry, and nothing else removes them.
+			s.sessionsByReceiverIndex.Range(func(key, value interface{}) bool {
+				if value.(*WireGuardSession).expired(now) {
+					s.sessionsByReceiverIndex.Delete(key)
+				}
+				return true
+			})
 			metrics.RecordProxyIdleCleanupDuration(relayIfname, "session", time.Since(cleanupStart).Seconds())
 		case <-s.ctx.Done():
 			return
@@ -1133,9 +1224,9 @@ func (s *UDPProxyServer) cleanupIdleProxyMappings() {
 			cleanupStart := time.Now()
 			now := time.Now()
 			s.proxyMappings.Range(func(key, value interface{}) bool {
-				mapping := value.(ProxyMapping)
+				lastUsed := time.Unix(0, value.(*proxyMappingEntry).lastUsed.Load())
 				// Remove mappings that haven't been used in 30 minutes
-				if now.Sub(mapping.LastUsed) > 30*time.Minute {
+				if now.Sub(lastUsed) > 30*time.Minute {
 					s.proxyMappings.Delete(key)
 					metrics.RecordProxyMapping(relayIfname, -1)
 					metrics.RecordProxyCleanupRemoved(relayIfname, "proxy_mapping", 1)
@@ -1193,12 +1284,13 @@ func (s *UDPProxyServer) notifyServer(endpoint ClientEndpoint) {
 	key := net.JoinHostPort(endpoint.IP, strconv.Itoa(endpoint.Port))
 	logger.Debug("About to store proxy mapping with key: %s (from endpoint IP=%s, Port=%d)", key, endpoint.IP, endpoint.Port)
 	mapping.LastUsed = time.Now()
+	mapping.Destinations = withMAC1Keys(mapping.Destinations)
 	if _, existed := s.proxyMappings.Load(key); existed {
 		metrics.RecordProxyMappingUpdate(relayIfname)
 	} else {
 		metrics.RecordProxyMapping(relayIfname, 1)
 	}
-	s.proxyMappings.Store(key, mapping)
+	s.proxyMappings.Store(key, newProxyMappingEntry(mapping))
 
 	logger.Debug("Stored proxy mapping for %s with %d destinations (timestamp: %v)", key, len(mapping.Destinations), mapping.LastUsed)
 }
@@ -1207,7 +1299,7 @@ func (s *UDPProxyServer) notifyServer(endpoint ClientEndpoint) {
 func (s *UDPProxyServer) UpdateProxyMapping(sourceIP string, sourcePort int, destinations []PeerDestination) {
 	key := net.JoinHostPort(sourceIP, strconv.Itoa(sourcePort))
 	mapping := ProxyMapping{
-		Destinations: destinations,
+		Destinations: withMAC1Keys(destinations),
 		LastUsed:     time.Now(),
 	}
 	if _, existed := s.proxyMappings.Load(key); existed {
@@ -1215,7 +1307,7 @@ func (s *UDPProxyServer) UpdateProxyMapping(sourceIP string, sourcePort int, des
 	} else {
 		metrics.RecordProxyMapping(relayIfname, 1)
 	}
-	s.proxyMappings.Store(key, mapping)
+	s.proxyMappings.Store(key, newProxyMappingEntry(mapping))
 }
 
 // OnPeerAdded clears connections and sessions for a specific WireGuard IP to allow re-establishment
@@ -1262,35 +1354,6 @@ func (s *UDPProxyServer) clearConnectionsForWGIP(wgIP string) {
 	}
 
 	logger.Info("Cleared %d connections for WG IP: %s", len(keysToDelete), wgIP)
-}
-
-// clearSessionsForWGIP removes all WireGuard sessions associated with a specific WireGuard IP
-func (s *UDPProxyServer) clearSessionsForIP(ip string) {
-	var keysToDelete []string
-
-	s.wgSessions.Range(func(key, value interface{}) bool {
-		keyStr := key.(string)
-		session := value.(*WireGuardSession)
-
-		// Check if the session's destination address contains the WG IP (thread-safe)
-		destAddr := session.GetDestAddr()
-		if destAddr != nil && destAddr.IP.String() == ip {
-			keysToDelete = append(keysToDelete, keyStr)
-			logger.Debug("Marking session for deletion for WG IP %s: %s", ip, keyStr)
-		}
-		return true
-	})
-
-	// Delete the sessions
-	for _, key := range keysToDelete {
-		s.wgSessions.Delete(key)
-	}
-	if len(keysToDelete) > 0 {
-		metrics.RecordSession(relayIfname, -int64(len(keysToDelete)))
-		metrics.RecordProxyCleanupRemoved(relayIfname, "session", int64(len(keysToDelete)))
-	}
-
-	logger.Debug("Cleared %d sessions for WG IP: %s", len(keysToDelete), ip)
 }
 
 // // clearProxyMappingsForWGIP removes all proxy mappings that have destinations pointing to a specific WireGuard IP
@@ -1355,17 +1418,27 @@ func containsIP(connectionKey, ip string) bool {
 // Returns the number of mappings that were updated
 func (s *UDPProxyServer) UpdateDestinationInMappings(oldDest, newDest PeerDestination) int {
 	updatedCount := 0
+	newDest = withMAC1Keys([]PeerDestination{newDest})[0]
 
 	s.proxyMappings.Range(func(key, value interface{}) bool {
 		keyStr := key.(string)
-		mapping := value.(ProxyMapping)
+		mapping := value.(*proxyMappingEntry).mapping
 		updated := false
 
 		// Check each destination in the mapping
 		for i, dest := range mapping.Destinations {
 			if dest.DestinationIP == oldDest.DestinationIP && dest.DestinationPort == oldDest.DestinationPort {
-				// Update this destination
-				mapping.Destinations[i] = newDest
+				if !updated {
+					// Packet workers may be reading the stored slice right
+					// now, so change a copy.
+					mapping.Destinations = append([]PeerDestination(nil), mapping.Destinations...)
+				}
+				replacement := newDest
+				if replacement.PublicKey == "" {
+					// The site moved, it didn't change keys.
+					replacement.PublicKey, replacement.mac1 = dest.PublicKey, dest.mac1
+				}
+				mapping.Destinations[i] = replacement
 				updated = true
 				logger.Debug("Updated destination in mapping %s: %s:%d -> %s:%d",
 					keyStr, oldDest.DestinationIP, oldDest.DestinationPort,
@@ -1376,7 +1449,7 @@ func (s *UDPProxyServer) UpdateDestinationInMappings(oldDest, newDest PeerDestin
 		// If we updated any destinations, store the updated mapping back
 		if updated {
 			mapping.LastUsed = time.Now()
-			s.proxyMappings.Store(keyStr, mapping)
+			s.proxyMappings.Store(keyStr, newProxyMappingEntry(mapping))
 			updatedCount++
 		}
 
@@ -1414,6 +1487,8 @@ func (s *UDPProxyServer) trackCommunicationPattern(fromAddr, toAddr *net.UDPAddr
 
 	if existingPattern, ok := s.commPatterns.Load(patternKey); ok {
 		pattern := existingPattern.(*CommunicationPattern)
+		pattern.mu.Lock()
+		defer pattern.mu.Unlock()
 
 		// Update the pattern
 		if fromClient {
@@ -1429,7 +1504,6 @@ func (s *UDPProxyServer) trackCommunicationPattern(fromAddr, toAddr *net.UDPAddr
 		}
 
 		pattern.PacketCount++
-		s.commPatterns.Store(patternKey, pattern)
 
 		// Check if we have bidirectional communication and can rebuild a session
 		s.tryRebuildSession(pattern)
@@ -1455,7 +1529,8 @@ func (s *UDPProxyServer) trackCommunicationPattern(fromAddr, toAddr *net.UDPAddr
 	}
 }
 
-// tryRebuildSession attempts to rebuild a WireGuard session from communication patterns
+// tryRebuildSession attempts to rebuild a WireGuard session from communication patterns.
+// The caller holds pattern.mu.
 func (s *UDPProxyServer) tryRebuildSession(pattern *CommunicationPattern) {
 	// Require both indices and a minimum amount of bidirectional traffic
 	if pattern.ClientIndex == 0 || pattern.DestIndex == 0 || pattern.PacketCount < 4 {
@@ -1546,10 +1621,12 @@ func (s *UDPProxyServer) cleanupIdleCommunicationPatterns() {
 				pattern := value.(*CommunicationPattern)
 
 				// Get the most recent activity
+				pattern.mu.Lock()
 				lastActivity := pattern.LastFromClient
 				if pattern.LastFromDest.After(lastActivity) {
 					lastActivity = pattern.LastFromDest
 				}
+				pattern.mu.Unlock()
 
 				// Remove patterns that haven't had activity in 20 minutes
 				if now.Sub(lastActivity) > 20*time.Minute {
