@@ -610,8 +610,8 @@ func main() {
 			if err != nil {
 				logger.Fatal("Failed to generate private key: %v", err)
 			}
-			// save the key to the file
-			err = os.WriteFile(generateAndSaveKeyTo, []byte(key.String()), 0644)
+			// save the key to the file, readable by its owner only
+			err = os.WriteFile(generateAndSaveKeyTo, []byte(key.String()), 0600)
 			if err != nil {
 				logger.Fatal("Failed to save private key: %v", err)
 			}
