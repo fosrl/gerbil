@@ -654,7 +654,7 @@ func main() {
 		// loop until we get the config
 		for wgconfig.PrivateKey == "" {
 			logger.Info("Fetching remote config from %s", remoteConfigURL+"/gerbil/get-config")
-			wgconfig, err = loadRemoteConfig(remoteConfigURL+"/gerbil/get-config", key, reachableAt)
+			wgconfig, err = loadRemoteConfig(remoteConfigURL+"/gerbil/get-config", key, reachableAt, false)
 			if err != nil {
 				logger.Error("Failed to load configuration: %v", err)
 				time.Sleep(5 * time.Second)
@@ -744,7 +744,7 @@ func main() {
 	var fetchTrustedUpstreams func() ([]string, error)
 	if configFile == "" {
 		fetchTrustedUpstreams = func() ([]string, error) {
-			cfg, err := loadRemoteConfig(remoteConfigURL+"/gerbil/get-config", key, reachableAt)
+			cfg, err := loadRemoteConfig(remoteConfigURL+"/gerbil/get-config", key, reachableAt, true)
 			return cfg.TrustedUpstreams, err
 		}
 	}
@@ -818,14 +818,26 @@ func main() {
 // stalling startup or the trusted upstreams refresh.
 var remoteConfigClient = &http.Client{Timeout: 30 * time.Second}
 
-func loadRemoteConfig(url string, key wgtypes.Key, reachableAt string) (WgConfig, error) {
-	var body *bytes.Buffer
-	if reachableAt == "" {
-		body = bytes.NewBuffer([]byte(fmt.Sprintf(`{"publicKey": %q}`, key.PublicKey().String())))
-	} else {
-		body = bytes.NewBuffer([]byte(fmt.Sprintf(`{"publicKey": %q, "reachableAt": %q}`, key.PublicKey().String(), reachableAt)))
+// remoteConfigRequest is the get-config request body.
+type remoteConfigRequest struct {
+	PublicKey   string `json:"publicKey"`
+	ReachableAt string `json:"reachableAt,omitempty"`
+	// TrustedUpstreamsOnly asks Pangolin for just the trusted upstreams,
+	// skipping the peer list (a query over every site and client on the
+	// node). Older Pangolin versions ignore it and send the full config.
+	TrustedUpstreamsOnly bool `json:"trustedUpstreamsOnly,omitempty"`
+}
+
+func loadRemoteConfig(url string, key wgtypes.Key, reachableAt string, trustedUpstreamsOnly bool) (WgConfig, error) {
+	payload, err := json.Marshal(remoteConfigRequest{
+		PublicKey:            key.PublicKey().String(),
+		ReachableAt:          reachableAt,
+		TrustedUpstreamsOnly: trustedUpstreamsOnly,
+	})
+	if err != nil {
+		return WgConfig{}, err
 	}
-	resp, err := remoteConfigClient.Post(url, "application/json", body)
+	resp, err := remoteConfigClient.Post(url, "application/json", bytes.NewReader(payload))
 	if err != nil {
 		// print the error
 		logger.Error("Error fetching remote config %s: %v", url, err)
