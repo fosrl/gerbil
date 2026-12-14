@@ -59,6 +59,10 @@ type WgConfig struct {
 	RelayPort  int    `json:"relayPort"`
 	IpAddress  string `json:"ipAddress"`
 	Peers      []Peer `json:"peers"`
+	// TrustedUpstreams lists the other exit nodes that may forward SNI
+	// connections here with a PROXY protocol header. Pangolin sends it in the
+	// remote config; it is merged with --trusted-upstreams.
+	TrustedUpstreams []string `json:"trustedUpstreams,omitempty"`
 }
 
 type Peer struct {
@@ -458,7 +462,7 @@ func main() {
 		flag.StringVar(&localOverridesStr, "local-overrides", "", "Comma-separated list of local overrides for SNI proxy")
 	}
 	if trustedUpstreamsStr == "" {
-		flag.StringVar(&trustedUpstreamsStr, "trusted-upstreams", "", "Comma-separated list of trusted upstream proxy domain names/IPs that can send PROXY protocol")
+		flag.StringVar(&trustedUpstreamsStr, "trusted-upstreams", "", "Comma-separated list of trusted upstream proxy domain names/IPs that can send PROXY protocol (merged with the list from the remote config)")
 	}
 
 	if proxyProtocolStr != "" {
@@ -718,11 +722,27 @@ func main() {
 	}
 
 	var trustedUpstreams []string
-	if trustedUpstreamsStr != "" {
-		trustedUpstreams = strings.Split(trustedUpstreamsStr, ",")
-		for i, upstream := range trustedUpstreams {
-			trustedUpstreams[i] = strings.TrimSpace(upstream)
+	seenUpstreams := make(map[string]struct{})
+	addTrustedUpstream := func(upstream string) {
+		upstream = strings.TrimSpace(upstream)
+		if upstream == "" {
+			return
 		}
+		if _, ok := seenUpstreams[upstream]; ok {
+			return
+		}
+		seenUpstreams[upstream] = struct{}{}
+		trustedUpstreams = append(trustedUpstreams, upstream)
+	}
+	if trustedUpstreamsStr != "" {
+		for _, upstream := range strings.Split(trustedUpstreamsStr, ",") {
+			addTrustedUpstream(upstream)
+		}
+	}
+	for _, upstream := range wgconfig.TrustedUpstreams {
+		addTrustedUpstream(upstream)
+	}
+	if len(trustedUpstreams) > 0 {
 		logger.Info("Trusted upstreams configured: %v", trustedUpstreams)
 	}
 
