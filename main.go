@@ -579,6 +579,11 @@ func main() {
 				}
 				listenAddr = ":" + port
 			}
+		} else if strings.HasPrefix(reachableAt, "redis://") {
+			// redis://<name>: Pangolin relays requests to the Pangolin next to
+			// us, which calls its local_exit_node_reachable_at (default
+			// http://gerbil:3004). Without this the server would bind :80.
+			listenAddr = ":3004"
 		}
 	} else if listenAddr == "" {
 		listenAddr = ":3003"
