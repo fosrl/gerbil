@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -721,27 +722,13 @@ func main() {
 		logger.Info("Local overrides configured: %v", localOverrides)
 	}
 
-	var trustedUpstreams []string
-	seenUpstreams := make(map[string]struct{})
-	addTrustedUpstream := func(upstream string) {
-		upstream = strings.TrimSpace(upstream)
-		if upstream == "" {
-			return
-		}
-		if _, ok := seenUpstreams[upstream]; ok {
-			return
-		}
-		seenUpstreams[upstream] = struct{}{}
-		trustedUpstreams = append(trustedUpstreams, upstream)
-	}
+	// Trusted upstreams come from --trusted-upstreams plus the list in the
+	// config (Pangolin sends the endpoints of its other gerbil exit nodes).
+	var flagTrustedUpstreams []string
 	if trustedUpstreamsStr != "" {
-		for _, upstream := range strings.Split(trustedUpstreamsStr, ",") {
-			addTrustedUpstream(upstream)
-		}
+		flagTrustedUpstreams = strings.Split(trustedUpstreamsStr, ",")
 	}
-	for _, upstream := range wgconfig.TrustedUpstreams {
-		addTrustedUpstream(upstream)
-	}
+	trustedUpstreams := mergeTrustedUpstreams(flagTrustedUpstreams, wgconfig.TrustedUpstreams)
 	if len(trustedUpstreams) > 0 {
 		logger.Info("Trusted upstreams configured: %v", trustedUpstreams)
 	}
@@ -749,6 +736,22 @@ func main() {
 	proxySNI, err = proxy.NewSNIProxy(sniProxyPort, remoteConfigURL, key.PublicKey().String(), localProxyAddr, localProxyPort, localOverrides, proxyProtocol, trustedUpstreams)
 	if err != nil {
 		logger.Fatal("Failed to create proxy: %v", err)
+	}
+
+	// Refetch the list from Pangolin and re-resolve every name periodically,
+	// so gerbil nodes added later (or whose IPs change) become trusted
+	// without a restart.
+	var fetchTrustedUpstreams func() ([]string, error)
+	if configFile == "" {
+		fetchTrustedUpstreams = func() ([]string, error) {
+			cfg, err := loadRemoteConfig(remoteConfigURL+"/gerbil/get-config", key, reachableAt)
+			return cfg.TrustedUpstreams, err
+		}
+	}
+	if fetchTrustedUpstreams != nil || len(trustedUpstreams) > 0 {
+		group.Go(func() error {
+			return periodicTrustedUpstreamsRefresh(groupCtx, proxySNI, flagTrustedUpstreams, wgconfig.TrustedUpstreams, trustedUpstreams, fetchTrustedUpstreams)
+		})
 	}
 
 	if err := proxySNI.Start(); err != nil {
@@ -811,6 +814,10 @@ func main() {
 	}
 }
 
+// remoteConfigClient fetches get-config; the timeout keeps a hung request from
+// stalling startup or the trusted upstreams refresh.
+var remoteConfigClient = &http.Client{Timeout: 30 * time.Second}
+
 func loadRemoteConfig(url string, key wgtypes.Key, reachableAt string) (WgConfig, error) {
 	var body *bytes.Buffer
 	if reachableAt == "" {
@@ -818,7 +825,7 @@ func loadRemoteConfig(url string, key wgtypes.Key, reachableAt string) (WgConfig
 	} else {
 		body = bytes.NewBuffer([]byte(fmt.Sprintf(`{"publicKey": %q, "reachableAt": %q}`, key.PublicKey().String(), reachableAt)))
 	}
-	resp, err := http.Post(url, "application/json", body)
+	resp, err := remoteConfigClient.Post(url, "application/json", body)
 	if err != nil {
 		// print the error
 		logger.Error("Error fetching remote config %s: %v", url, err)
@@ -832,6 +839,12 @@ func loadRemoteConfig(url string, key wgtypes.Key, reachableAt string) (WgConfig
 	if err != nil {
 		metrics.RecordRemoteConfigFetch("error")
 		return WgConfig{}, err
+	}
+
+	// An error body would otherwise unmarshal into an empty config.
+	if resp.StatusCode != http.StatusOK {
+		metrics.RecordRemoteConfigFetch("error")
+		return WgConfig{}, fmt.Errorf("remote config %s returned status %d: %s", url, resp.StatusCode, strings.TrimSpace(string(data)))
 	}
 
 	var config WgConfig
@@ -1755,6 +1768,63 @@ func handleUpdateLocalSNIs(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"status": "Local SNIs updated successfully",
 	})
+}
+
+// trustedUpstreamsRefreshInterval is how often the trusted upstream list is
+// refetched from Pangolin and its hostnames re-resolved.
+const trustedUpstreamsRefreshInterval = 5 * time.Minute
+
+// mergeTrustedUpstreams combines trusted upstream lists, trimming entries and
+// dropping blanks and duplicates while keeping first-seen order.
+func mergeTrustedUpstreams(lists ...[]string) []string {
+	var merged []string
+	seen := make(map[string]struct{})
+	for _, list := range lists {
+		for _, upstream := range list {
+			upstream = strings.TrimSpace(upstream)
+			if upstream == "" {
+				continue
+			}
+			if _, ok := seen[upstream]; ok {
+				continue
+			}
+			seen[upstream] = struct{}{}
+			merged = append(merged, upstream)
+		}
+	}
+	return merged
+}
+
+// periodicTrustedUpstreamsRefresh keeps the SNI proxy's trusted upstreams
+// current. When fetch is set (remote config) it is called for Pangolin's list;
+// if that fails, the last list received is kept. Every tick re-resolves all
+// names, so a changed DNS record is picked up as well.
+func periodicTrustedUpstreamsRefresh(ctx context.Context, sni *proxy.SNIProxy, flagUpstreams, configUpstreams, current []string, fetch func() ([]string, error)) error {
+	ticker := time.NewTicker(trustedUpstreamsRefreshInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			if fetch != nil {
+				upstreams, err := fetch()
+				if err != nil {
+					logger.Warn("Failed to refresh trusted upstreams, keeping the previous list: %v", err)
+				} else {
+					configUpstreams = upstreams
+				}
+			}
+
+			updated := mergeTrustedUpstreams(flagUpstreams, configUpstreams)
+			if !slices.Equal(updated, current) {
+				logger.Info("Trusted upstreams changed: %v", updated)
+				current = updated
+			}
+			sni.SetTrustedUpstreams(ctx, updated)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 func periodicBandwidthCheck(ctx context.Context, endpoint string) error {

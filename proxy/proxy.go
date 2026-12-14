@@ -110,8 +110,15 @@ type SNIProxy struct {
 	activeTunnels     map[string]*activeTunnel
 	activeTunnelsLock sync.Mutex
 
-	// Trusted upstream proxies that can send PROXY protocol
-	trustedUpstreams map[string]struct{}
+	// Trusted upstream proxies that can send PROXY protocol. trustedUpstreams
+	// holds the configured names plus every IP they resolved to, and is what
+	// incoming connections are checked against. trustedUpstreamIPs keeps the
+	// last successful resolution per name so a failed lookup during a refresh
+	// keeps trusting the IPs that name had before. Both are replaced, never
+	// mutated, under trustedUpstreamsLock.
+	trustedUpstreams     map[string]struct{}
+	trustedUpstreamIPs   map[string][]string
+	trustedUpstreamsLock sync.RWMutex
 
 	// Reusable HTTP client for API requests
 	httpClient *http.Client
@@ -161,7 +168,7 @@ func (p *SNIProxy) parseProxyProtocolHeader(conn net.Conn) (*ProxyProtocolInfo, 
 	// Resolve the remote IP to hostname to check if it's trusted
 	// For simplicity, we'll check the IP directly in trusted upstreams
 	// In production, you might want to do reverse DNS lookup
-	if _, isTrusted := p.trustedUpstreams[remoteHost]; !isTrusted {
+	if !p.isTrustedUpstream(remoteHost) {
 		// Not from trusted upstream, return original connection
 		return nil, conn, nil
 	}
@@ -420,36 +427,19 @@ func NewSNIProxy(port int, remoteConfigURL, publicKey, localProxyAddr string, lo
 		}
 	}
 
-	// Create trusted upstreams map
-	trustedMap := make(map[string]struct{})
-	for _, upstream := range trustedUpstreams {
-		if upstream != "" {
-			// Add both the domain and potentially resolved IPs
-			trustedMap[upstream] = struct{}{}
-
-			// Try to resolve the domain to IPs and add them too
-			if ips, err := net.LookupIP(upstream); err == nil {
-				for _, ip := range ips {
-					trustedMap[ip.String()] = struct{}{}
-				}
-			}
-		}
-	}
-
 	proxy := &SNIProxy{
-		port:             port,
-		cache:            cache.New(3*time.Second, 10*time.Minute),
-		ctx:              ctx,
-		cancel:           cancel,
-		localProxyAddr:   localProxyAddr,
-		localProxyPort:   localProxyPort,
-		remoteConfigURL:  remoteConfigURL,
-		publicKey:        publicKey,
-		proxyProtocol:    proxyProtocol,
-		localSNIs:        make(map[string]struct{}),
-		localOverrides:   overridesMap,
-		activeTunnels:    make(map[string]*activeTunnel),
-		trustedUpstreams: trustedMap,
+		port:            port,
+		cache:           cache.New(3*time.Second, 10*time.Minute),
+		ctx:             ctx,
+		cancel:          cancel,
+		localProxyAddr:  localProxyAddr,
+		localProxyPort:  localProxyPort,
+		remoteConfigURL: remoteConfigURL,
+		publicKey:       publicKey,
+		proxyProtocol:   proxyProtocol,
+		localSNIs:       make(map[string]struct{}),
+		localOverrides:  overridesMap,
+		activeTunnels:   make(map[string]*activeTunnel),
 		httpClient: &http.Client{
 			Timeout: 5 * time.Second,
 			Transport: &http.Transport{
@@ -466,7 +456,79 @@ func NewSNIProxy(port int, remoteConfigURL, publicKey, localProxyAddr string, lo
 		},
 	}
 
+	proxy.SetTrustedUpstreams(ctx, trustedUpstreams)
+
 	return proxy, nil
+}
+
+// trustedUpstreamLookupTimeout bounds each DNS lookup done by
+// SetTrustedUpstreams so one slow name cannot stall a refresh.
+const trustedUpstreamLookupTimeout = 5 * time.Second
+
+// SetTrustedUpstreams replaces the set of upstreams allowed to send PROXY
+// protocol headers. Each entry is a hostname or IP; hostnames are resolved now
+// and their IPs trusted too. If a hostname fails to resolve, the IPs from its
+// last successful lookup are kept. It is safe to call while the proxy is
+// serving, but calls must not run concurrently with each other.
+func (p *SNIProxy) SetTrustedUpstreams(ctx context.Context, upstreams []string) {
+	p.trustedUpstreamsLock.RLock()
+	previousIPs := p.trustedUpstreamIPs
+	p.trustedUpstreamsLock.RUnlock()
+
+	trusted := make(map[string]struct{})
+	resolved := make(map[string][]string)
+
+	for _, upstream := range upstreams {
+		upstream = strings.TrimSpace(upstream)
+		if upstream == "" {
+			continue
+		}
+		trusted[upstream] = struct{}{}
+
+		if ip := net.ParseIP(upstream); ip != nil {
+			trusted[ip.String()] = struct{}{}
+			continue
+		}
+
+		lookupCtx, cancel := context.WithTimeout(ctx, trustedUpstreamLookupTimeout)
+		addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, upstream)
+		cancel()
+
+		var ips []string
+		if err != nil {
+			ips = previousIPs[upstream]
+			logger.Warn("Failed to resolve trusted upstream %s, keeping %d previously resolved IPs: %v", upstream, len(ips), err)
+		} else {
+			for _, addr := range addrs {
+				ips = append(ips, addr.IP.String())
+			}
+		}
+
+		resolved[upstream] = ips
+		for _, ip := range ips {
+			trusted[ip] = struct{}{}
+		}
+	}
+
+	p.trustedUpstreamsLock.Lock()
+	p.trustedUpstreams = trusted
+	p.trustedUpstreamIPs = resolved
+	p.trustedUpstreamsLock.Unlock()
+}
+
+// hasTrustedUpstreams reports whether any upstream is trusted, so connections
+// can skip PROXY protocol parsing entirely when none are configured.
+func (p *SNIProxy) hasTrustedUpstreams() bool {
+	p.trustedUpstreamsLock.RLock()
+	defer p.trustedUpstreamsLock.RUnlock()
+	return len(p.trustedUpstreams) > 0
+}
+
+func (p *SNIProxy) isTrustedUpstream(host string) bool {
+	p.trustedUpstreamsLock.RLock()
+	defer p.trustedUpstreamsLock.RUnlock()
+	_, ok := p.trustedUpstreams[host]
+	return ok
 }
 
 // Start begins listening for connections
@@ -627,7 +689,7 @@ func (p *SNIProxy) handleConnection(clientConn net.Conn) {
 	var proxyInfo *ProxyProtocolInfo
 	var actualClientConn net.Conn = clientConn
 
-	if len(p.trustedUpstreams) > 0 {
+	if p.hasTrustedUpstreams() {
 		var err error
 		proxyInfo, actualClientConn, err = p.parseProxyProtocolHeader(clientConn)
 		if err != nil {
