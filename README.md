@@ -95,6 +95,7 @@ All CLI arguments can also be provided via environment variables:
 - `LISTEN`: Address to listen on for HTTP server (deprecated, overridden by `REACHABLE_AT`)
 - `GENERATE_AND_SAVE_KEY_TO`: Path to save generated private key
 - `REACHABLE_AT`: Endpoint of the HTTP server to tell remote config about
+- `SHARED_SECRET`: Secret shared with Pangolin (`gerbil.shared_secret` in its config), sent with the remote config request. Pangolin only sends WireGuard preshared keys to a Gerbil that presents it. Also available as `--shared-secret`, but the environment variable keeps it out of the process list. With a secret set, Gerbil does not follow redirects on that request, and warns at start if the secret would travel over plain http to a public address.
 - `LOG_LEVEL`: Log level (DEBUG, INFO, WARN, ERROR, FATAL)
 - `MTU`: MTU of the WireGuard interface
 - `NOTIFY_URL`: URL to notify on peer changes

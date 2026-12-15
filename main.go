@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	_ "net/http/pprof"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -75,7 +76,29 @@ type Peer struct {
 	// BandwidthBurst optionally overrides the global --bandwidth-burst for this peer (e.g. "4mb").
 	// Empty means use the global default.
 	BandwidthBurst string `json:"bandwidthBurst,omitempty"`
+	// PresharedKey is an optional WireGuard preshared key (base64, 32 bytes) mixed into the
+	// handshake with this peer. The peer must be configured with the same key or the handshake
+	// fails. Empty means no preshared key.
+	PresharedKey string `json:"presharedKey,omitempty"`
 }
+
+// capabilityPresharedKey is reported to Pangolin in the get-config request so it only sends
+// preshared keys to a Gerbil that applies them. A Gerbil that ignored the field would leave
+// the other end of the tunnel unable to complete a handshake.
+const capabilityPresharedKey = "wgPresharedKey"
+
+// gerbilCapabilities lists the optional features this build supports.
+var gerbilCapabilities = []string{capabilityPresharedKey}
+
+// sharedSecretHeader carries sharedSecret in the get-config request. Pangolin identifies a
+// Gerbil by the public key in the request body, which anyone can claim, so it only sends
+// preshared keys (and only records this Gerbil's capabilities) when the secret matches the
+// one in its own config (gerbil.shared_secret).
+const sharedSecretHeader = "X-Gerbil-Secret"
+
+// sharedSecret is set with --shared-secret or SHARED_SECRET. Empty means the header is not
+// sent and Pangolin sends no preshared keys.
+var sharedSecret string
 
 type PeerBandwidth struct {
 	PublicKey string  `json:"publicKey"`
@@ -346,6 +369,7 @@ func main() {
 	listenAddr = os.Getenv("LISTEN")
 	generateAndSaveKeyTo = os.Getenv("GENERATE_AND_SAVE_KEY_TO")
 	reachableAt = os.Getenv("REACHABLE_AT")
+	sharedSecret = os.Getenv("SHARED_SECRET")
 	logLevel = os.Getenv("LOG_LEVEL")
 	mtu = os.Getenv("MTU")
 	notifyURL = os.Getenv("NOTIFY_URL")
@@ -426,6 +450,10 @@ func main() {
 
 	if reachableAt == "" {
 		flag.StringVar(&reachableAt, "reachableAt", "", "Endpoint of the http server to tell remote config about")
+	}
+
+	if sharedSecret == "" {
+		flag.StringVar(&sharedSecret, "shared-secret", "", "Secret shared with Pangolin (gerbil.shared_secret), needed to receive WireGuard preshared keys. Prefer the SHARED_SECRET environment variable")
 	}
 
 	if logLevel == "" {
@@ -656,6 +684,10 @@ func main() {
 			wgconfig.PrivateKey = key.String()
 		}
 	} else {
+		if sharedSecret != "" && sharedSecretExposed(remoteConfigURL) {
+			logger.Warn("The shared secret, and the WireGuard preshared keys it unlocks, are sent to %s over plain http. Use an https URL, or keep Gerbil and Pangolin on the same host or private network.", remoteConfigURL)
+		}
+
 		// loop until we get the config
 		for wgconfig.PrivateKey == "" {
 			logger.Info("Fetching remote config from %s", remoteConfigURL+"/gerbil/get-config")
@@ -821,7 +853,37 @@ func main() {
 
 // remoteConfigClient fetches get-config; the timeout keeps a hung request from
 // stalling startup or the trusted upstreams refresh.
-var remoteConfigClient = &http.Client{Timeout: 30 * time.Second}
+var remoteConfigClient = &http.Client{
+	Timeout: 30 * time.Second,
+	// The request carries the shared secret when one is set, and Go forwards custom headers
+	// across redirects, even to another host or from https to http. Pangolin never redirects
+	// this endpoint, so with a secret no redirect is followed: the 3xx is returned and
+	// reported as a failed fetch.
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if sharedSecret != "" {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	},
+}
+
+// sharedSecretExposed reports whether sending the shared secret to rawURL puts it on a
+// network in clear text: plain http to anything but this host, a private address or a
+// single-label name (a container or host on the local network).
+func sharedSecretExposed(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "https" {
+		return false
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		return !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast()
+	}
+	return host != "localhost" && strings.Contains(host, ".")
+}
 
 // remoteConfigRequest is the get-config request body.
 type remoteConfigRequest struct {
@@ -831,6 +893,9 @@ type remoteConfigRequest struct {
 	// skipping the peer list (a query over every site and client on the
 	// node). Older Pangolin versions ignore it and send the full config.
 	TrustedUpstreamsOnly bool `json:"trustedUpstreamsOnly,omitempty"`
+	// Capabilities lists optional features this Gerbil supports (see
+	// gerbilCapabilities). Older Pangolin versions ignore it.
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 func loadRemoteConfig(url string, key wgtypes.Key, reachableAt string, trustedUpstreamsOnly bool) (WgConfig, error) {
@@ -838,11 +903,20 @@ func loadRemoteConfig(url string, key wgtypes.Key, reachableAt string, trustedUp
 		PublicKey:            key.PublicKey().String(),
 		ReachableAt:          reachableAt,
 		TrustedUpstreamsOnly: trustedUpstreamsOnly,
+		Capabilities:         gerbilCapabilities,
 	})
 	if err != nil {
 		return WgConfig{}, err
 	}
-	resp, err := remoteConfigClient.Post(url, "application/json", bytes.NewReader(payload))
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return WgConfig{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if sharedSecret != "" {
+		req.Header.Set(sharedSecretHeader, sharedSecret)
+	}
+	resp, err := remoteConfigClient.Do(req)
 	if err != nil {
 		// print the error
 		logger.Error("Error fetching remote config %s: %v", url, err)
@@ -1023,8 +1097,10 @@ func ensureWireguardPeers(peers []Peer) error {
 
 	// get the peer public keys
 	var currentPeers []string
+	currentPresharedKeys := make(map[string]wgtypes.Key, len(device.Peers))
 	for _, peer := range device.Peers {
 		currentPeers = append(currentPeers, peer.PublicKey.String())
+		currentPresharedKeys[peer.PublicKey.String()] = peer.PresharedKey
 	}
 
 	// remove any peers that are not in the config
@@ -1058,10 +1134,51 @@ func ensureWireguardPeers(peers []Peer) error {
 			if err := addPeerInternal(configPeer); err != nil {
 				return fmt.Errorf("failed to add peer: %v", err)
 			}
+			continue
+		}
+
+		// The peer already exists: bring its preshared key in line with the config, so a key
+		// that was added, changed or removed while Gerbil kept running is not left stale.
+		wantPSK, err := parsePresharedKey(configPeer.PresharedKey)
+		if err != nil {
+			return fmt.Errorf("failed to parse preshared key for peer %s: %v", configPeer.PublicKey, err)
+		}
+		if currentPresharedKeys[configPeer.PublicKey] != wantPSK {
+			if err := setPeerPresharedKeyInternal(configPeer.PublicKey, wantPSK); err != nil {
+				return fmt.Errorf("failed to update preshared key: %v", err)
+			}
 		}
 	}
 
 	return nil
+}
+
+// parsePresharedKey decodes an optional base64 WireGuard preshared key. An empty string
+// yields the zero key, which WireGuard treats as "no preshared key".
+func parsePresharedKey(psk string) (wgtypes.Key, error) {
+	if psk == "" {
+		return wgtypes.Key{}, nil
+	}
+	return wgtypes.ParseKey(psk)
+}
+
+// setPeerPresharedKeyInternal sets (or, with the zero key, clears) the preshared key of an
+// existing peer without touching its allowed IPs. Callers must hold wgMu.
+func setPeerPresharedKeyInternal(publicKey string, psk wgtypes.Key) error {
+	pubKey, err := wgtypes.ParseKey(publicKey)
+	if err != nil {
+		return fmt.Errorf("failed to parse public key: %v", err)
+	}
+
+	config := wgtypes.Config{
+		Peers: []wgtypes.PeerConfig{{
+			PublicKey:    pubKey,
+			UpdateOnly:   true,
+			PresharedKey: &psk,
+		}},
+	}
+
+	return wgClient.ConfigureDevice(interfaceName, config)
 }
 
 func ensureMSSClamping() error {
@@ -1336,6 +1453,12 @@ func handleAddPeer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if _, err := parsePresharedKey(peer.PresharedKey); err != nil {
+		http.Error(w, "Invalid preshared key", http.StatusBadRequest)
+		metrics.RecordPeerOperation("add", "error")
+		return
+	}
+
 	err := addPeer(peer)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1366,6 +1489,13 @@ func addPeerInternal(peer Peer) error {
 		return fmt.Errorf("failed to parse public key: %v", err)
 	}
 
+	// Always set the preshared key, so that re-adding a peer without one clears a key left
+	// over from an earlier add. For a peer that never had one this is a no-op.
+	presharedKey, err := parsePresharedKey(peer.PresharedKey)
+	if err != nil {
+		return fmt.Errorf("failed to parse preshared key: %v", err)
+	}
+
 	logger.Debug("Adding peer %s with AllowedIPs: %v", peer.PublicKey, peer.AllowedIPs)
 
 	// parse allowed IPs into array of net.IPNet
@@ -1388,8 +1518,9 @@ func addPeerInternal(peer Peer) error {
 	}
 
 	peerConfig := wgtypes.PeerConfig{
-		PublicKey:  pubKey,
-		AllowedIPs: allowedIPs,
+		PublicKey:    pubKey,
+		AllowedIPs:   allowedIPs,
+		PresharedKey: &presharedKey,
 	}
 
 	config := wgtypes.Config{
