@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	_ "net/http/pprof"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -88,6 +89,16 @@ const capabilityPresharedKey = "wgPresharedKey"
 
 // gerbilCapabilities lists the optional features this build supports.
 var gerbilCapabilities = []string{capabilityPresharedKey}
+
+// sharedSecretHeader carries sharedSecret in the get-config request. Pangolin identifies a
+// Gerbil by the public key in the request body, which anyone can claim, so it only sends
+// preshared keys (and only records this Gerbil's capabilities) when the secret matches the
+// one in its own config (gerbil.shared_secret).
+const sharedSecretHeader = "X-Gerbil-Secret"
+
+// sharedSecret is set with --shared-secret or SHARED_SECRET. Empty means the header is not
+// sent and Pangolin sends no preshared keys.
+var sharedSecret string
 
 type PeerBandwidth struct {
 	PublicKey string  `json:"publicKey"`
@@ -358,6 +369,7 @@ func main() {
 	listenAddr = os.Getenv("LISTEN")
 	generateAndSaveKeyTo = os.Getenv("GENERATE_AND_SAVE_KEY_TO")
 	reachableAt = os.Getenv("REACHABLE_AT")
+	sharedSecret = os.Getenv("SHARED_SECRET")
 	logLevel = os.Getenv("LOG_LEVEL")
 	mtu = os.Getenv("MTU")
 	notifyURL = os.Getenv("NOTIFY_URL")
@@ -438,6 +450,10 @@ func main() {
 
 	if reachableAt == "" {
 		flag.StringVar(&reachableAt, "reachableAt", "", "Endpoint of the http server to tell remote config about")
+	}
+
+	if sharedSecret == "" {
+		flag.StringVar(&sharedSecret, "shared-secret", "", "Secret shared with Pangolin (gerbil.shared_secret), needed to receive WireGuard preshared keys. Prefer the SHARED_SECRET environment variable")
 	}
 
 	if logLevel == "" {
@@ -668,6 +684,10 @@ func main() {
 			wgconfig.PrivateKey = key.String()
 		}
 	} else {
+		if sharedSecret != "" && sharedSecretExposed(remoteConfigURL) {
+			logger.Warn("The shared secret, and the WireGuard preshared keys it unlocks, are sent to %s over plain http. Use an https URL, or keep Gerbil and Pangolin on the same host or private network.", remoteConfigURL)
+		}
+
 		// loop until we get the config
 		for wgconfig.PrivateKey == "" {
 			logger.Info("Fetching remote config from %s", remoteConfigURL+"/gerbil/get-config")
@@ -833,7 +853,37 @@ func main() {
 
 // remoteConfigClient fetches get-config; the timeout keeps a hung request from
 // stalling startup or the trusted upstreams refresh.
-var remoteConfigClient = &http.Client{Timeout: 30 * time.Second}
+var remoteConfigClient = &http.Client{
+	Timeout: 30 * time.Second,
+	// The request carries the shared secret when one is set, and Go forwards custom headers
+	// across redirects, even to another host or from https to http. Pangolin never redirects
+	// this endpoint, so with a secret no redirect is followed: the 3xx is returned and
+	// reported as a failed fetch.
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if sharedSecret != "" {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	},
+}
+
+// sharedSecretExposed reports whether sending the shared secret to rawURL puts it on a
+// network in clear text: plain http to anything but this host, a private address or a
+// single-label name (a container or host on the local network).
+func sharedSecretExposed(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "https" {
+		return false
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		return !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast()
+	}
+	return host != "localhost" && strings.Contains(host, ".")
+}
 
 // remoteConfigRequest is the get-config request body.
 type remoteConfigRequest struct {
@@ -858,7 +908,15 @@ func loadRemoteConfig(url string, key wgtypes.Key, reachableAt string, trustedUp
 	if err != nil {
 		return WgConfig{}, err
 	}
-	resp, err := remoteConfigClient.Post(url, "application/json", bytes.NewReader(payload))
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return WgConfig{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if sharedSecret != "" {
+		req.Header.Set(sharedSecretHeader, sharedSecret)
+	}
+	resp, err := remoteConfigClient.Do(req)
 	if err != nil {
 		// print the error
 		logger.Error("Error fetching remote config %s: %v", url, err)

@@ -98,3 +98,75 @@ func TestLoadRemoteConfigSendsCapabilities(t *testing.T) {
 		t.Fatalf("peers = %+v, want one peer with its preshared key", cfg.Peers)
 	}
 }
+
+func TestLoadRemoteConfigSendsSharedSecret(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, strings.Join(r.Header.Values(sharedSecretHeader), ","))
+		_, _ = w.Write([]byte(`{"listenPort":51820,"ipAddress":"100.89.128.1/24","peers":[]}`))
+	}))
+	defer srv.Close()
+
+	key, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	defer func(old string) { sharedSecret = old }(sharedSecret)
+	for _, secret := range []string{"", "a-shared-secret"} {
+		sharedSecret = secret
+		if _, err := loadRemoteConfig(srv.URL, key, "", false); err != nil {
+			t.Fatalf("loadRemoteConfig: %v", err)
+		}
+	}
+	if len(got) != 2 || got[0] != "" || got[1] != "a-shared-secret" {
+		t.Fatalf("secret headers = %q, want none then the secret", got)
+	}
+}
+
+func TestLoadRemoteConfigDoesNotFollowRedirectsWithSecret(t *testing.T) {
+	var seen []string
+	hits := 0
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		seen = append(seen, r.Header.Values(sharedSecretHeader)...)
+		_, _ = w.Write([]byte(`{"listenPort":51820,"ipAddress":"100.89.128.1/24","peers":[]}`))
+	}))
+	defer other.Close()
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, other.URL, status)
+		}))
+		key, err := wgtypes.GeneratePrivateKey()
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		old := sharedSecret
+		sharedSecret = "a-shared-secret"
+		_, err = loadRemoteConfig(srv.URL, key, "", false)
+		sharedSecret = old
+		srv.Close()
+		if err == nil {
+			t.Fatalf("status %d: loadRemoteConfig followed a redirect while carrying the secret", status)
+		}
+	}
+	if hits != 0 || len(seen) != 0 {
+		t.Fatalf("redirect target got %d request(s) and secret headers %q, want none", hits, seen)
+	}
+}
+
+func TestSharedSecretExposed(t *testing.T) {
+	for rawURL, want := range map[string]bool{
+		"https://pangolin.example.com/api/v1": false,
+		"http://pangolin.example.com/api/v1":  true,
+		"http://203.0.113.7:3001/api/v1":      true,
+		"http://pangolin:3001/api/v1":         false,
+		"http://localhost:3001/api/v1":        false,
+		"http://127.0.0.1:3001/api/v1":        false,
+		"http://[::1]:3001/api/v1":            false,
+		"http://10.0.0.5:3001/api/v1":         false,
+	} {
+		if got := sharedSecretExposed(rawURL); got != want {
+			t.Errorf("sharedSecretExposed(%q) = %v, want %v", rawURL, got, want)
+		}
+	}
+}
