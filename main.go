@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	_ "net/http/pprof"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -64,6 +65,9 @@ type WgConfig struct {
 	// connections here with a PROXY protocol header. Pangolin sends it in the
 	// remote config; it is merged with --trusted-upstreams.
 	TrustedUpstreams []string `json:"trustedUpstreams,omitempty"`
+	// RouterAuth, when set, turns on /router/* over TLS on the public SNI
+	// port for the AI gateway on other nodes (see routerauth.go).
+	RouterAuth *RouterAuth `json:"routerAuth,omitempty"`
 }
 
 type Peer struct {
@@ -238,6 +242,45 @@ var routerProxy = &httputil.ReverseProxy{
 	},
 }
 
+// routerDestinations limits where /router/* may forward to: IP addresses in
+// this exit node's WireGuard network, where Pangolin allocates every site's
+// subnet, other than gerbil's own address. Without it, the caller could reach
+// the internet, gerbil's own API or the cloud metadata service through it.
+var routerDestinations struct {
+	network netip.Prefix
+	self    netip.Addr
+}
+
+// setRouterDestinations takes the exit node's address in CIDR form (the
+// remote config's ipAddress, e.g. "100.89.137.1/20").
+func setRouterDestinations(ipAddress string) error {
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(ipAddress))
+	if err != nil {
+		return fmt.Errorf("parse exit node address %q: %w", ipAddress, err)
+	}
+	routerDestinations.network = prefix.Masked()
+	routerDestinations.self = prefix.Addr()
+	return nil
+}
+
+// routerDestinationAllowed reports whether hostport (from pangolinDestHeader,
+// without a scheme) is an IP literal in the exit node's WireGuard network.
+// Hostnames are refused so DNS can't point a request elsewhere.
+func routerDestinationAllowed(hostport string) bool {
+	host, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return false
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return routerDestinations.network.IsValid() &&
+		routerDestinations.network.Contains(addr) &&
+		addr != routerDestinations.self
+}
+
 func handleRouter(w http.ResponseWriter, r *http.Request) {
 	dest := r.Header.Get(pangolinDestHeader)
 	hostOverride := r.Header.Get(pangolinHostHeader)
@@ -247,9 +290,18 @@ func handleRouter(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("Missing %s header", pangolinDestHeader), http.StatusBadRequest)
 		return
 	}
-	_, host := splitDestHeader(dest)
+	scheme, host := splitDestHeader(dest)
 	if _, _, err := net.SplitHostPort(host); err != nil {
 		http.Error(w, "Invalid destination", http.StatusBadRequest)
+		return
+	}
+	if scheme != "http" && scheme != "https" {
+		http.Error(w, "Invalid destination", http.StatusBadRequest)
+		return
+	}
+	if !routerDestinationAllowed(host) {
+		logger.Warn("Router request to %s refused: not in this exit node's WireGuard network", host)
+		http.Error(w, "Destination not allowed", http.StatusForbidden)
 		return
 	}
 
@@ -759,6 +811,20 @@ func main() {
 		})
 	}
 
+	if err := setRouterDestinations(wgconfig.IpAddress); err != nil {
+		logger.Error("Refusing all /router/ requests: %v", err)
+	}
+
+	var routerTLSServer *http.Server
+	if wgconfig.RouterAuth != nil {
+		routerTLSServer, err = startRouterTLS(proxySNI, wgconfig.RouterAuth)
+		if err != nil {
+			logger.Error("Not serving /router/ on the SNI port: %v", err)
+		} else {
+			logger.Info("Serving /router/ over TLS on the SNI port as %s", routerSNI)
+		}
+	}
+
 	if err := proxySNI.Start(); err != nil {
 		logger.Fatal("Failed to start proxy: %v", err)
 	}
@@ -801,6 +867,9 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = server.Shutdown(shutdownCtx)
+		if routerTLSServer != nil {
+			_ = routerTLSServer.Shutdown(shutdownCtx)
+		}
 		// Stop background components as the context is canceled
 		if proxySNI != nil {
 			_ = proxySNI.Stop()
