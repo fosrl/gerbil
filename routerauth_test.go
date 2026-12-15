@@ -52,7 +52,7 @@ func pinnedClient(pub ed25519.PublicKey) *http.Client {
 func TestRouterOverSNIPort(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		fmt.Fprintf(w, "path=%s auth=%q body=%s", r.URL.Path, r.Header.Get("Authorization"), body)
+		fmt.Fprintf(w, "path=%s auth=%q token=%q body=%s", r.URL.Path, r.Header.Get("Authorization"), r.Header.Get(routerAuthHeader), body)
 	}))
 	defer backend.Close()
 
@@ -85,8 +85,10 @@ func TestRouterOverSNIPort(t *testing.T) {
 	sendTo := func(client *http.Client, token, dest string) (*http.Response, error) {
 		req, _ := http.NewRequest("POST", url, strings.NewReader("hello"))
 		req.Header.Set(pangolinDestHeader, dest)
+		// The destination's own credentials, which must pass through.
+		req.Header.Set("Authorization", "Bearer provider-key")
 		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set(routerAuthHeader, token)
 		}
 		return client.Do(req)
 	}
@@ -104,7 +106,7 @@ func TestRouterOverSNIPort(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("status %d: %s", resp.StatusCode, body)
 		}
-		if want := `path=/v1/chat/completions auth="" body=hello`; string(body) != want {
+		if want := `path=/v1/chat/completions auth="Bearer provider-key" token="" body=hello`; string(body) != want {
 			t.Fatalf("got %q, want %q", body, want)
 		}
 	})
@@ -151,7 +153,7 @@ func TestRouterOverSNIPort(t *testing.T) {
 
 	t.Run("other paths are not served", func(t *testing.T) {
 		req, _ := http.NewRequest("POST", fmt.Sprintf("https://127.0.0.1:%d/peer", port), nil)
-		req.Header.Set("Authorization", "Bearer secret-token")
+		req.Header.Set(routerAuthHeader, "secret-token")
 		resp, err := pinnedClient(pub).Do(req)
 		if err != nil {
 			t.Fatal(err)

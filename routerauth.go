@@ -32,7 +32,7 @@ const routerSNI = "router.gerbil.invalid"
 // /router/* over TLS on the public SNI port (as routerSNI) so the AI gateway
 // on another node can reach it without a private network.
 type RouterAuth struct {
-	// Token is the bearer token callers must send. Base64.
+	// Token is what callers must send in routerAuthHeader.
 	Token string `json:"token"`
 	// TLSSeed is the Ed25519 seed of the TLS key. Pangolin derives the same
 	// key and accepts only that public key from this node, so the
@@ -71,23 +71,29 @@ func routerTLSConfig(seedB64 string) (*tls.Config, error) {
 	}, nil
 }
 
-// requireRouterToken rejects requests without "Authorization: Bearer <token>".
+// routerAuthHeader carries the router token. It is separate from
+// Authorization, which belongs to the destination (an AI provider's API key,
+// or a client's own credentials) and is forwarded untouched. Must match
+// Pangolin's GERBIL_ROUTER_AUTH_HEADER.
+const routerAuthHeader = "p-router-auth"
+
+// requireRouterToken rejects requests whose routerAuthHeader isn't token.
 func requireRouterToken(token string, next http.HandlerFunc) http.HandlerFunc {
-	want := []byte("Bearer " + token)
+	want := []byte(token)
 	return func(w http.ResponseWriter, r *http.Request) {
-		got := []byte(r.Header.Get("Authorization"))
+		got := []byte(r.Header.Get(routerAuthHeader))
 		if subtle.ConstantTimeCompare(got, want) != 1 {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
 		// Not for the destination.
-		r.Header.Del("Authorization")
+		r.Header.Del(routerAuthHeader)
 		next(w, r)
 	}
 }
 
 // startRouterTLS registers routerSNI on the SNI proxy and serves /router/*
-// behind the bearer token on it. The returned server is shut down by the
+// behind the router token on it. The returned server is shut down by the
 // caller.
 func startRouterTLS(sni *proxy.SNIProxy, auth *RouterAuth) (*http.Server, error) {
 	if strings.TrimSpace(auth.Token) == "" {
