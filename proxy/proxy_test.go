@@ -213,3 +213,30 @@ func TestBuildProxyProtocolHeaderFromInfoIPv4MappedSource(t *testing.T) {
 		t.Errorf("Expected header %q, got %q", expected, header)
 	}
 }
+
+func TestIsLocalSNI(t *testing.T) {
+	proxy := &SNIProxy{
+		localSNIs: map[string]struct{}{
+			"exact.example.com":  {},
+			"*.apps.example.com": {},
+		},
+	}
+
+	cases := []struct {
+		hostname string
+		want     bool
+	}{
+		{"exact.example.com", true},     // exact hit
+		{"foo.apps.example.com", true},  // single-label wildcard hit
+		{"a.b.apps.example.com", false}, // multi-label must not match single-label wildcard
+		{"apps.example.com", false},     // parent itself is not covered by "*.apps.example.com"
+		{"other.example.com", false},    // unrelated host
+		{"localhost", false},            // no dot
+		{"*.apps.example.com", true},    // literal wildcard entry (exact hit)
+	}
+	for _, tc := range cases {
+		if got := proxy.isLocalSNI(tc.hostname); got != tc.want {
+			t.Errorf("isLocalSNI(%q) = %v, want %v", tc.hostname, got, tc.want)
+		}
+	}
+}

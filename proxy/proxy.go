@@ -761,6 +761,25 @@ func (p *SNIProxy) handleConnection(clientConn net.Conn) {
 	p.pipe(hostname, actualClientConn, targetConn, clientReader)
 }
 
+// isLocalSNI reports whether hostname is served locally. Pangolin pushes
+// wildcard resources into localSNIs as "*.parent", so in addition to an
+// exact match we check the single-label wildcard parent: "foo.apps.example.com"
+// matches "*.apps.example.com", but "a.b.apps.example.com" does not
+// (consistent with TLS wildcard semantics).
+func (p *SNIProxy) isLocalSNI(hostname string) bool {
+	p.localSNIsLock.RLock()
+	defer p.localSNIsLock.RUnlock()
+	if _, ok := p.localSNIs[hostname]; ok {
+		return true
+	}
+	if i := strings.IndexByte(hostname, '.'); i >= 0 {
+		if _, ok := p.localSNIs["*"+hostname[i:]]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // getRoute retrieves routing information for a hostname
 func (p *SNIProxy) getRoute(hostname, clientAddr string) (*RouteRecord, error) {
 	// Check local overrides first
@@ -774,11 +793,8 @@ func (p *SNIProxy) getRoute(hostname, clientAddr string) (*RouteRecord, error) {
 		}, nil
 	}
 
-	// Fast path: check if hostname is in localSNIs
-	p.localSNIsLock.RLock()
-	_, isLocal := p.localSNIs[hostname]
-	p.localSNIsLock.RUnlock()
-	if isLocal {
+	// Fast path: check if hostname is in localSNIs (exact or wildcard parent)
+	if p.isLocalSNI(hostname) {
 		metrics.RecordProxyRouteLookup("local")
 		return &RouteRecord{
 			Hostname:   hostname,
