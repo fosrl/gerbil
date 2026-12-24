@@ -453,6 +453,23 @@ func (s *UDPProxyServer) readPackets() {
 	}
 }
 
+// allowHolePunch reports whether another packet counted under key fits in the
+// limit of 2 per second.
+func (s *UDPProxyServer) allowHolePunch(key string, now time.Time) bool {
+	entryVal, _ := s.holePunchRateLimiter.LoadOrStore(key, &holePunchRateLimitEntry{
+		windowStart: now,
+	})
+	entry := entryVal.(*holePunchRateLimitEntry)
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if now.Sub(entry.windowStart) >= time.Second {
+		entry.count = 0
+		entry.windowStart = now
+	}
+	entry.count++
+	return entry.count <= 2
+}
+
 // packetWorker processes incoming packets from the channel.
 func (s *UDPProxyServer) packetWorker() {
 	for packet := range s.packetChan {
@@ -467,26 +484,15 @@ func (s *UDPProxyServer) packetWorker() {
 			// mapping alive, and it must not count against the hole punch
 			// rate limit.
 			metrics.RecordUDPPacket(relayIfname, "nat_keepalive", "in")
+		} else if isReflectRequest(packet.data) {
+			s.handleReflectRequest(packet)
 		} else {
 			metrics.RecordUDPPacket(relayIfname, "hole_punch", "in")
 			metrics.RecordUDPPacketSize(relayIfname, "hole_punch", float64(packet.n))
 			// Rate limit: allow at most 2 hole punch messages per IP:Port per second
-			rateLimitKey := packet.remoteAddr.String()
-			entryVal, _ := s.holePunchRateLimiter.LoadOrStore(rateLimitKey, &holePunchRateLimitEntry{
-				windowStart: time.Now(),
-			})
-			rlEntry := entryVal.(*holePunchRateLimitEntry)
-			rlEntry.mu.Lock()
-			now := time.Now()
-			if now.Sub(rlEntry.windowStart) >= time.Second {
-				rlEntry.count = 0
-				rlEntry.windowStart = now
-			}
-			rlEntry.count++
-			allowed := rlEntry.count <= 2
-			rlEntry.mu.Unlock()
+			allowed := s.allowHolePunch(packet.remoteAddr.String(), time.Now())
 			if !allowed {
-				// logger.Debug("Rate limiting hole punch message from %s", rateLimitKey)
+				// logger.Debug("Rate limiting hole punch message from %s", packet.remoteAddr)
 				metrics.RecordHolePunchEvent(relayIfname, "rate_limited")
 				bufferPool.Put(packet.data[:1500])
 				continue
