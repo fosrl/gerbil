@@ -1127,6 +1127,11 @@ func ensureWireguardPeers(peers []Peer) error {
 			if err := addPeerInternal(configPeer); err != nil {
 				return fmt.Errorf("failed to add peer: %v", err)
 			}
+		} else if doTrafficShaping {
+			// The interface outlived a restart, so this peer is already in WireGuard,
+			// but initTrafficShaping has just cleared every class. Shape it again with
+			// the limit from the config, which may also have changed.
+			applyPeerShaping(configPeer, configPeer.AllowedIPs)
 		}
 	}
 
@@ -1472,29 +1477,7 @@ func addPeerInternal(peer Peer) error {
 	// Setup bandwidth limiting for each peer IP, using the peer-specific limit if one was
 	// supplied and falling back to the global default otherwise.
 	if doTrafficShaping {
-		limit, err := resolvePeerShapingLimit(peer.BandwidthLimit, peer.BandwidthBurst)
-		if err != nil {
-			// Peers from the remote config skip the HTTP validation. Never leave the peer
-			// unshaped: keep its own rate without a burst if that is valid, otherwise fall
-			// back to the global defaults (validated at startup).
-			rate := peer.BandwidthLimit
-			if rate == "" {
-				rate = bandwidthLimit
-			}
-			if noBurst, rateErr := newShapingLimit(rate, ""); rateErr == nil {
-				logger.Warn("Invalid bandwidth settings for peer %s (%v), using %s with no burst", peer.PublicKey, err, noBurst)
-				limit = noBurst
-			} else {
-				logger.Warn("Invalid bandwidth settings for peer %s (%v), using defaults", peer.PublicKey, err)
-				limit, _ = newShapingLimit(bandwidthLimit, bandwidthBurst)
-			}
-		}
-		logger.Debug("doTrafficShaping is true, setting up bandwidth limits (%s) for %d prefixes", limit, len(shapedPrefixes))
-		for _, prefix := range shapedPrefixes {
-			if err := setupPeerBandwidthLimit(prefix, limit); err != nil {
-				logger.Warn("Failed to setup bandwidth limit for %s: %v", prefix, err)
-			}
-		}
+		applyPeerShaping(peer, shapedPrefixes)
 	} else {
 		logger.Debug("doTrafficShaping is false, skipping bandwidth limit setup")
 	}
@@ -1513,6 +1496,40 @@ func addPeerInternal(peer Peer) error {
 	metrics.RecordAllowedIPsCount(interfaceName, peer.PublicKey, int64(len(peer.AllowedIPs)))
 
 	return nil
+}
+
+// peerShapingLimit returns the limit to shape peer with: its own BandwidthLimit/BandwidthBurst,
+// falling back to the global defaults for anything it leaves empty.
+func peerShapingLimit(peer Peer) shapingLimit {
+	limit, err := resolvePeerShapingLimit(peer.BandwidthLimit, peer.BandwidthBurst)
+	if err == nil {
+		return limit
+	}
+	// Peers from the remote config skip the HTTP validation. Never leave the peer
+	// unshaped: keep its own rate without a burst if that is valid, otherwise fall
+	// back to the global defaults (validated at startup).
+	rate := peer.BandwidthLimit
+	if rate == "" {
+		rate = bandwidthLimit
+	}
+	if noBurst, rateErr := newShapingLimit(rate, ""); rateErr == nil {
+		logger.Warn("Invalid bandwidth settings for peer %s (%v), using %s with no burst", peer.PublicKey, err, noBurst)
+		return noBurst
+	}
+	logger.Warn("Invalid bandwidth settings for peer %s (%v), using defaults", peer.PublicKey, err)
+	limit, _ = newShapingLimit(bandwidthLimit, bandwidthBurst)
+	return limit
+}
+
+// applyPeerShaping sets peer's limit on each of its allowed-IP prefixes.
+func applyPeerShaping(peer Peer, prefixes []string) {
+	limit := peerShapingLimit(peer)
+	logger.Debug("Setting up bandwidth limits (%s) for peer %s on %d prefixes", limit, peer.PublicKey, len(prefixes))
+	for _, prefix := range prefixes {
+		if err := setupPeerBandwidthLimit(prefix, limit); err != nil {
+			logger.Warn("Failed to setup bandwidth limit for %s: %v", prefix, err)
+		}
+	}
 }
 
 func handleRemovePeer(w http.ResponseWriter, r *http.Request) {
