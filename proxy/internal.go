@@ -71,6 +71,10 @@ func newHandoffConn(conn net.Conn, reader io.Reader) *handoffConn {
 
 func (c *handoffConn) Read(b []byte) (int, error) { return c.reader.Read(b) }
 
+// NetConn returns the client's connection, like tls.Conn's method. Reading from it
+// directly would miss what was peeked.
+func (c *handoffConn) NetConn() net.Conn { return c.Conn }
+
 func (c *handoffConn) Close() error {
 	err := c.Conn.Close()
 	c.closeOnce.Do(func() { close(c.done) })

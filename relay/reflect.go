@@ -62,7 +62,7 @@ func (s *UDPProxyServer) handleReflectRequest(packet Packet) {
 	if response == nil {
 		return
 	}
-	if _, err := s.conn.WriteToUDP(response, packet.remoteAddr); err != nil {
+	if err := s.clientWriter(packet.remoteAddr)(response); err != nil {
 		logger.Debug("Failed to send reflection reply to %s: %v", packet.remoteAddr, err)
 	}
 }

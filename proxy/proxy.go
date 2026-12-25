@@ -138,11 +138,10 @@ type SNIProxy struct {
 	// with every IP ever seen.
 	perIPConnections sync.Map
 
-	// internalSNI and internalListener route connections for one reserved
-	// SNI name to an in-process listener instead of to Traefik or another
-	// exit node. Set with SetInternalRoute before Start.
-	internalSNI      string
-	internalListener *InternalListener
+	// internalRoutes sends connections for reserved SNI names to in-process
+	// listeners instead of to Traefik or another exit node. Set with
+	// SetInternalRoute before Start.
+	internalRoutes map[string]*InternalListener
 }
 
 type activeTunnel struct {
@@ -538,18 +537,20 @@ func (p *SNIProxy) isTrustedUpstream(host string) bool {
 }
 
 // SetInternalRoute makes connections whose SNI is exactly sni go to l
-// instead of being routed. Call it before Start.
+// instead of being routed. Call it before Start, once per name.
 func (p *SNIProxy) SetInternalRoute(sni string, l *InternalListener) {
-	p.internalSNI = sni
-	p.internalListener = l
+	if p.internalRoutes == nil {
+		p.internalRoutes = make(map[string]*InternalListener)
+	}
+	p.internalRoutes[sni] = l
 }
 
 // handOffInternal passes the connection, with its peeked ClientHello, to the
 // internal listener and waits until it is closed (or the proxy stops), so the
 // connection keeps counting against the connection limits while in use.
-func (p *SNIProxy) handOffInternal(conn net.Conn, clientReader io.Reader) {
+func (p *SNIProxy) handOffInternal(l *InternalListener, conn net.Conn, clientReader io.Reader) {
 	hc := newHandoffConn(conn, clientReader)
-	if !p.internalListener.deliver(hc) {
+	if !l.deliver(hc) {
 		return
 	}
 	metrics.RecordProxyRouteLookup("internal")
@@ -764,8 +765,8 @@ func (p *SNIProxy) handleConnection(clientConn net.Conn) {
 		return
 	}
 
-	if p.internalListener != nil && hostname == p.internalSNI {
-		p.handOffInternal(actualClientConn, clientReader)
+	if l, ok := p.internalRoutes[hostname]; ok {
+		p.handOffInternal(l, actualClientConn, clientReader)
 		return
 	}
 
