@@ -295,6 +295,9 @@ type UDPProxyServer struct {
 	notifyClient *http.Client
 	// lastNotifyDropWarn (unix nanos) throttles the queue-full warning
 	lastNotifyDropWarn atomic.Int64
+	// tcpClients holds the clients connected over the TCP relay, keyed by the
+	// address made up for them (see tcp.go). map[string]*tcpClient
+	tcpClients sync.Map
 	// ReachableAt is the URL where this server can be reached
 	ReachableAt string
 }
@@ -473,128 +476,124 @@ func (s *UDPProxyServer) allowHolePunch(key string, now time.Time) bool {
 // packetWorker processes incoming packets from the channel.
 func (s *UDPProxyServer) packetWorker() {
 	for packet := range s.packetChan {
-		// Determine packet type by inspecting the first byte.
-		if packet.n > 0 && packet.data[0] >= 1 && packet.data[0] <= 4 {
-			metrics.RecordUDPPacket(relayIfname, "wireguard", "in")
-			metrics.RecordUDPPacketSize(relayIfname, "wireguard", float64(packet.n))
-			// Process as a WireGuard packet.
-			s.handleWireGuardPacket(packet.data, packet.remoteAddr)
-		} else if bytes.Equal(packet.data, natKeepalivePacket) {
-			// Nothing to do: the packet reaching us is what keeps the NAT
-			// mapping alive, and it must not count against the hole punch
-			// rate limit.
-			metrics.RecordUDPPacket(relayIfname, "nat_keepalive", "in")
-		} else if isReflectRequest(packet.data) {
-			s.handleReflectRequest(packet)
-		} else {
-			metrics.RecordUDPPacket(relayIfname, "hole_punch", "in")
-			metrics.RecordUDPPacketSize(relayIfname, "hole_punch", float64(packet.n))
-			// Rate limit: allow at most 2 hole punch messages per IP:Port per second
-			allowed := s.allowHolePunch(packet.remoteAddr.String(), time.Now())
-			if !allowed {
-				// logger.Debug("Rate limiting hole punch message from %s", packet.remoteAddr)
-				metrics.RecordHolePunchEvent(relayIfname, "rate_limited")
-				bufferPool.Put(packet.data[:1500])
-				continue
-			}
-
-			// Process as an encrypted hole punch message
-			var encMsg EncryptedHolePunchMessage
-			if err := json.Unmarshal(packet.data, &encMsg); err != nil {
-				logger.Error("Error unmarshaling encrypted message: %v", err)
-				metrics.RecordHolePunchEvent(relayIfname, "error")
-				// Return the buffer to the pool for reuse and continue with next packet
-				bufferPool.Put(packet.data[:1500])
-				continue
-			}
-
-			if encMsg.EphemeralPublicKey == "" {
-				logger.Error("Received malformed message without ephemeral key")
-				metrics.RecordHolePunchEvent(relayIfname, "error")
-				// Return the buffer to the pool for reuse and continue with next packet
-				bufferPool.Put(packet.data[:1500])
-				continue
-			}
-
-			// This appears to be an encrypted message
-			decryptedData, err := s.decryptMessage(encMsg)
-			if err != nil {
-				// logger.Error("Failed to decrypt message: %v", err)
-				metrics.RecordHolePunchEvent(relayIfname, "error")
-				// Return the buffer to the pool for reuse and continue with next packet
-				bufferPool.Put(packet.data[:1500])
-				continue
-			}
-
-			// Process the decrypted hole punch message
-			var msg HolePunchMessage
-			if err := json.Unmarshal(decryptedData, &msg); err != nil {
-				logger.Error("Error unmarshaling decrypted message: %v", err)
-				metrics.RecordHolePunchEvent(relayIfname, "error")
-				// Return the buffer to the pool for reuse and continue with next packet
-				bufferPool.Put(packet.data[:1500])
-				continue
-			}
-
-			endpoint := ClientEndpoint{
-				NewtID:            msg.NewtID,
-				OlmID:             msg.OlmID,
-				Token:             msg.Token,
-				IP:                packet.remoteAddr.IP.String(),
-				Port:              packet.remoteAddr.Port,
-				Timestamp:         time.Now().Unix(),
-				ReachableAt:       s.ReachableAt,
-				ExitNodePublicKey: s.privateKey.PublicKey().String(),
-				ClientPublicKey:   msg.PublicKey,
-			}
-			logger.Debug("Created endpoint from packet remoteAddr %s: IP=%s, Port=%d", packet.remoteAddr.String(), endpoint.IP, endpoint.Port)
-
-			// Check if anything meaningful changed before queuing an HTTP notification.
-			// The cache expires after 2.5 s so the server always receives a fresh
-			// timestamp within its 5-second staleness window.
-			const endpointCacheTTL = 2500 * time.Millisecond
-			cacheKey := endpoint.OlmID + ":" + endpoint.NewtID
-			newState := cachedEndpointState{
-				OlmID:     endpoint.OlmID,
-				NewtID:    endpoint.NewtID,
-				Token:     endpoint.Token,
-				IP:        endpoint.IP,
-				Port:      endpoint.Port,
-				PublicKey: endpoint.ClientPublicKey,
-			}
-			if cached, ok := s.lastEndpointCache.Load(cacheKey); ok {
-				entry := cached.(cachedEndpointEntry)
-				if entry.state == newState && time.Since(entry.cachedAt) < endpointCacheTTL {
-					// Endpoint unchanged and cache still fresh - skip the HTTP call.
-					logger.Debug("Endpoint unchanged for %s, skipping notification", cacheKey)
-					metrics.RecordHolePunchEvent(relayIfname, "deduplicated")
-					metrics.RecordHolePunchEvent(relayIfname, "success")
-					bufferPool.Put(packet.data[:1500])
-					continue
-				}
-			}
-			s.lastEndpointCache.Store(cacheKey, cachedEndpointEntry{state: newState, cachedAt: time.Now()})
-
-			// Queue the notification asynchronously so the hot path is not blocked by HTTP.
-			select {
-			case s.notifyChan <- endpoint:
-			case <-s.ctx.Done():
-				// shutting down
-			default:
-				// Forget the cached state so the client's next hole punch is
-				// sent instead of being deduplicated against this dropped one.
-				s.lastEndpointCache.Delete(cacheKey)
-				metrics.RecordHolePunchEvent(relayIfname, "queue_full")
-				now := time.Now().UnixNano()
-				last := s.lastNotifyDropWarn.Load()
-				if now-last >= int64(notifyDropWarnInterval) && s.lastNotifyDropWarn.CompareAndSwap(last, now) {
-					logger.Warn("Notification queue full (%d queued), dropping hole punch notifications; the server may be slow or unreachable", len(s.notifyChan))
-				}
-			}
-			metrics.RecordHolePunchEvent(relayIfname, "success")
-		}
+		s.processPacket(packet)
 		// Return the buffer to the pool for reuse.
 		bufferPool.Put(packet.data[:1500])
+	}
+}
+
+// processPacket handles one packet from a client, whether it came over UDP or
+// the TCP relay (see tcp.go). It doesn't keep packet.data.
+func (s *UDPProxyServer) processPacket(packet Packet) {
+	// Determine packet type by inspecting the first byte.
+	if packet.n > 0 && packet.data[0] >= 1 && packet.data[0] <= 4 {
+		metrics.RecordUDPPacket(relayIfname, "wireguard", "in")
+		metrics.RecordUDPPacketSize(relayIfname, "wireguard", float64(packet.n))
+		// Process as a WireGuard packet.
+		s.handleWireGuardPacket(packet.data, packet.remoteAddr)
+	} else if bytes.Equal(packet.data, natKeepalivePacket) {
+		// Nothing to do: the packet reaching us is what keeps the NAT
+		// mapping alive, and it must not count against the hole punch
+		// rate limit.
+		metrics.RecordUDPPacket(relayIfname, "nat_keepalive", "in")
+	} else if isReflectRequest(packet.data) {
+		s.handleReflectRequest(packet)
+	} else {
+		metrics.RecordUDPPacket(relayIfname, "hole_punch", "in")
+		metrics.RecordUDPPacketSize(relayIfname, "hole_punch", float64(packet.n))
+		// Rate limit: allow at most 2 hole punch messages per IP:Port per second
+		allowed := s.allowHolePunch(packet.remoteAddr.String(), time.Now())
+		if !allowed {
+			// logger.Debug("Rate limiting hole punch message from %s", packet.remoteAddr)
+			metrics.RecordHolePunchEvent(relayIfname, "rate_limited")
+			return
+		}
+
+		// Process as an encrypted hole punch message
+		var encMsg EncryptedHolePunchMessage
+		if err := json.Unmarshal(packet.data, &encMsg); err != nil {
+			logger.Error("Error unmarshaling encrypted message: %v", err)
+			metrics.RecordHolePunchEvent(relayIfname, "error")
+			return
+		}
+
+		if encMsg.EphemeralPublicKey == "" {
+			logger.Error("Received malformed message without ephemeral key")
+			metrics.RecordHolePunchEvent(relayIfname, "error")
+			return
+		}
+
+		// This appears to be an encrypted message
+		decryptedData, err := s.decryptMessage(encMsg)
+		if err != nil {
+			// logger.Error("Failed to decrypt message: %v", err)
+			metrics.RecordHolePunchEvent(relayIfname, "error")
+			return
+		}
+
+		// Process the decrypted hole punch message
+		var msg HolePunchMessage
+		if err := json.Unmarshal(decryptedData, &msg); err != nil {
+			logger.Error("Error unmarshaling decrypted message: %v", err)
+			metrics.RecordHolePunchEvent(relayIfname, "error")
+			return
+		}
+
+		endpoint := ClientEndpoint{
+			NewtID:            msg.NewtID,
+			OlmID:             msg.OlmID,
+			Token:             msg.Token,
+			IP:                packet.remoteAddr.IP.String(),
+			Port:              packet.remoteAddr.Port,
+			Timestamp:         time.Now().Unix(),
+			ReachableAt:       s.ReachableAt,
+			ExitNodePublicKey: s.privateKey.PublicKey().String(),
+			ClientPublicKey:   msg.PublicKey,
+		}
+		logger.Debug("Created endpoint from packet remoteAddr %s: IP=%s, Port=%d", packet.remoteAddr.String(), endpoint.IP, endpoint.Port)
+
+		// Check if anything meaningful changed before queuing an HTTP notification.
+		// The cache expires after 2.5 s so the server always receives a fresh
+		// timestamp within its 5-second staleness window.
+		const endpointCacheTTL = 2500 * time.Millisecond
+		cacheKey := endpoint.OlmID + ":" + endpoint.NewtID
+		newState := cachedEndpointState{
+			OlmID:     endpoint.OlmID,
+			NewtID:    endpoint.NewtID,
+			Token:     endpoint.Token,
+			IP:        endpoint.IP,
+			Port:      endpoint.Port,
+			PublicKey: endpoint.ClientPublicKey,
+		}
+		if cached, ok := s.lastEndpointCache.Load(cacheKey); ok {
+			entry := cached.(cachedEndpointEntry)
+			if entry.state == newState && time.Since(entry.cachedAt) < endpointCacheTTL {
+				// Endpoint unchanged and cache still fresh - skip the HTTP call.
+				logger.Debug("Endpoint unchanged for %s, skipping notification", cacheKey)
+				metrics.RecordHolePunchEvent(relayIfname, "deduplicated")
+				metrics.RecordHolePunchEvent(relayIfname, "success")
+				return
+			}
+		}
+		s.lastEndpointCache.Store(cacheKey, cachedEndpointEntry{state: newState, cachedAt: time.Now()})
+
+		// Queue the notification asynchronously so the hot path is not blocked by HTTP.
+		select {
+		case s.notifyChan <- endpoint:
+		case <-s.ctx.Done():
+			// shutting down
+		default:
+			// Forget the cached state so the client's next hole punch is
+			// sent instead of being deduplicated against this dropped one.
+			s.lastEndpointCache.Delete(cacheKey)
+			metrics.RecordHolePunchEvent(relayIfname, "queue_full")
+			now := time.Now().UnixNano()
+			last := s.lastNotifyDropWarn.Load()
+			if now-last >= int64(notifyDropWarnInterval) && s.lastNotifyDropWarn.CompareAndSwap(last, now) {
+				logger.Warn("Notification queue full (%d queued), dropping hole punch notifications; the server may be slow or unreachable", len(s.notifyChan))
+			}
+		}
+		metrics.RecordHolePunchEvent(relayIfname, "success")
 	}
 }
 
@@ -1090,6 +1089,7 @@ func (s *UDPProxyServer) evictLRUConnection() {
 
 func (s *UDPProxyServer) handleResponses(conn *net.UDPConn, destAddr *net.UDPAddr, remoteAddr *net.UDPAddr) {
 	buffer := make([]byte, 1500)
+	writeToClient := s.clientWriter(remoteAddr)
 	for {
 		n, err := conn.Read(buffer)
 		if err != nil {
@@ -1136,8 +1136,8 @@ func (s *UDPProxyServer) handleResponses(conn *net.UDPConn, destAddr *net.UDPAdd
 			}
 		}
 
-		// Forward the response back through the main listener
-		_, err = s.conn.WriteToUDP(buffer[:n], remoteAddr)
+		// Forward the response back the way the client came in
+		err = writeToClient(buffer[:n])
 		if err != nil {
 			logger.Error("Failed to forward response: %v", err)
 			metrics.RecordProxyConnectionError(relayIfname, "write_udp")

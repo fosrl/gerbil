@@ -53,6 +53,7 @@ var (
 	bandwidthBurst   string
 	ifbName          string // IFB device name for ingress traffic shaping
 	disableFirewall  bool
+	disableTCPRelay  bool
 )
 
 type WgConfig struct {
@@ -412,6 +413,7 @@ func main() {
 	bandwidthLimitStr := os.Getenv("BANDWIDTH_LIMIT")
 	bandwidthBurstStr := os.Getenv("BANDWIDTH_BURST")
 	disableFirewallStr := os.Getenv("DISABLE_FIREWALL")
+	disableTCPRelayStr := os.Getenv("DISABLE_TCP_RELAY")
 
 	// Read metrics env vars (defaults applied by DefaultMetricsConfig; these override defaults).
 	metricsEnabled = true // default
@@ -511,7 +513,7 @@ func main() {
 	if localProxyPortStr == "" {
 		flag.IntVar(&localProxyPort, "local-proxy-port", 443, "Local proxy port")
 	}
-	if localOverridesStr != "" {
+	if localOverridesStr == "" {
 		flag.StringVar(&localOverridesStr, "local-overrides", "", "Comma-separated list of local overrides for SNI proxy")
 	}
 	if trustedUpstreamsStr == "" {
@@ -537,6 +539,13 @@ func main() {
 	}
 	if disableFirewallStr == "" {
 		flag.BoolVar(&disableFirewall, "disable-firewall", false, "Disable WireGuard firewall rules to allow all inbound traffic on the interface")
+	}
+
+	if disableTCPRelayStr != "" {
+		disableTCPRelay = strings.ToLower(disableTCPRelayStr) == "true"
+	}
+	if disableTCPRelayStr == "" {
+		flag.BoolVar(&disableTCPRelay, "disable-tcp-relay", false, "Do not let sites and clients on networks that block UDP connect over TCP on the SNI port")
 	}
 
 	if bandwidthLimitStr != "" {
@@ -825,6 +834,15 @@ func main() {
 		}
 	}
 
+	var tcpRelayServer *http.Server
+	if disableTCPRelay {
+		logger.Info("TCP relay is disabled")
+	} else if tcpRelayServer, err = startTCPRelay(proxySNI, proxyRelay, wgconfig.ListenPort); err != nil {
+		logger.Error("Not serving the TCP relay on the SNI port: %v", err)
+	} else {
+		logger.Info("Serving the TCP relay on the SNI port as %s", relaySNI)
+	}
+
 	if err := proxySNI.Start(); err != nil {
 		logger.Fatal("Failed to start proxy: %v", err)
 	}
@@ -869,6 +887,9 @@ func main() {
 		_ = server.Shutdown(shutdownCtx)
 		if routerTLSServer != nil {
 			_ = routerTLSServer.Shutdown(shutdownCtx)
+		}
+		if tcpRelayServer != nil {
+			_ = tcpRelayServer.Close()
 		}
 		// Stop background components as the context is canceled
 		if proxySNI != nil {
