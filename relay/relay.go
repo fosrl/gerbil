@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1093,8 +1094,16 @@ func (s *UDPProxyServer) handleResponses(conn *net.UDPConn, destAddr *net.UDPAdd
 	for {
 		n, err := conn.Read(buffer)
 		if err != nil {
+			// The cleanup loops close the connection once it is out of the map
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			// Anything else is about one packet, such as ECONNREFUSED from an
+			// ICMP port unreachable while the destination restarts. The socket
+			// is still in use, so keep listening on it.
 			logger.Debug("Error reading response from %s: %v", destAddr.String(), err)
-			return
+			time.Sleep(10 * time.Millisecond)
+			continue
 		}
 		metrics.RecordUDPPacket(relayIfname, "wireguard", "in")
 		metrics.RecordUDPPacketSize(relayIfname, "wireguard", float64(n))
