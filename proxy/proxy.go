@@ -770,15 +770,7 @@ func (p *SNIProxy) handleConnection(clientConn net.Conn) {
 		return
 	}
 
-	// Get routing information - use original client address if available from PROXY protocol
-	var clientAddrStr string
-	if proxyInfo != nil {
-		clientAddrStr = fmt.Sprintf("%s:%d", proxyInfo.SrcIP, proxyInfo.SrcPort)
-	} else {
-		clientAddrStr = clientConn.RemoteAddr().String()
-	}
-
-	route, err := p.getRoute(hostname, clientAddrStr)
+	route, err := p.getRoute(hostname, clientIP(clientConn.RemoteAddr(), proxyInfo))
 	if err != nil {
 		logger.Debug("Failed to get route for %s: %v", hostname, err)
 		return
@@ -857,8 +849,22 @@ func (p *SNIProxy) handleConnection(clientConn net.Conn) {
 	p.pipe(hostname, actualClientConn, targetConn, clientReader)
 }
 
-// getRoute retrieves routing information for a hostname
-func (p *SNIProxy) getRoute(hostname, clientAddr string) (*RouteRecord, error) {
+// clientIP returns the client's IP address without its port, taken from the
+// PROXY protocol header when there was one.
+func clientIP(remoteAddr net.Addr, proxyInfo *ProxyProtocolInfo) string {
+	if proxyInfo != nil {
+		return proxyInfo.SrcIP
+	}
+	host, _, err := net.SplitHostPort(remoteAddr.String())
+	if err != nil {
+		return remoteAddr.String()
+	}
+	return host
+}
+
+// getRoute retrieves routing information for a hostname and the client
+// connecting to it
+func (p *SNIProxy) getRoute(hostname, clientIP string) (*RouteRecord, error) {
 	// Check local overrides first
 	if _, isOverride := p.localOverrides[hostname]; isOverride {
 		logger.Debug("Local override matched for hostname: %s", hostname)
@@ -891,7 +897,7 @@ func (p *SNIProxy) getRoute(hostname, clientAddr string) (*RouteRecord, error) {
 		}
 		logger.Debug("Cache hit for hostname: %s", hostname)
 		metrics.RecordProxyRouteLookup("cache_hit")
-		return cached.(*RouteRecord), nil
+		return p.routeForClient(hostname, clientIP, cached.([]string)), nil
 	}
 
 	logger.Debug("Cache miss for hostname: %s, querying API", hostname)
@@ -952,39 +958,40 @@ func (p *SNIProxy) getRoute(hostname, clientAddr string) (*RouteRecord, error) {
 		return nil, fmt.Errorf("failed to decode API response: %w", err)
 	}
 
-	endpoints := apiResponse.Endpoints
+	// Cache the endpoints rather than the selected route: the selection
+	// depends on the client, and the cache is shared by all of them.
+	p.cache.Set(hostname, apiResponse.Endpoints, cache.DefaultExpiration)
+	logger.Debug("Cached endpoints for hostname: %s", hostname)
 
-	// Default target configuration
-	targetHost := p.localProxyAddr
-	targetPort := p.localProxyPort
+	return p.routeForClient(hostname, clientIP, apiResponse.Endpoints), nil
+}
 
-	// If no endpoints returned, use local node
+// routeForClient builds the route a client takes to a hostname served by
+// endpoints. No endpoints means the hostname is served by the local node.
+func (p *SNIProxy) routeForClient(hostname, clientIP string, endpoints []string) *RouteRecord {
 	if len(endpoints) == 0 {
-		logger.Debug("No endpoints returned for hostname: %s, using local node", hostname)
-	} else {
-		// Select endpoint using consistent hashing for stickiness
-		selectedEndpoint := p.selectStickyEndpoint(clientAddr, endpoints)
-		targetHost = selectedEndpoint
-		targetPort = 443 // Default HTTPS port
-		logger.Debug("Selected endpoint %s for hostname %s from client %s", selectedEndpoint, hostname, clientAddr)
+		logger.Debug("No endpoints for hostname: %s, using local node", hostname)
+		return &RouteRecord{
+			Hostname:   hostname,
+			TargetHost: p.localProxyAddr,
+			TargetPort: p.localProxyPort,
+		}
 	}
 
-	route := &RouteRecord{
+	// Select endpoint using consistent hashing for stickiness
+	selectedEndpoint := p.selectStickyEndpoint(clientIP, endpoints)
+	logger.Debug("Selected endpoint %s for hostname %s from client %s", selectedEndpoint, hostname, clientIP)
+	return &RouteRecord{
 		Hostname:   hostname,
-		TargetHost: targetHost,
-		TargetPort: targetPort,
+		TargetHost: selectedEndpoint,
+		TargetPort: 443, // Default HTTPS port
 	}
-
-	// Cache the result
-	p.cache.Set(hostname, route, cache.DefaultExpiration)
-	logger.Debug("Cached route for hostname: %s", hostname)
-
-	return route, nil
 }
 
 // selectStickyEndpoint selects an endpoint using consistent hashing to ensure
-// the same client always routes to the same endpoint for load balancing
-func (p *SNIProxy) selectStickyEndpoint(clientAddr string, endpoints []string) string {
+// the same client always routes to the same endpoint for load balancing.
+// clientIP must not include the port, which differs for every connection.
+func (p *SNIProxy) selectStickyEndpoint(clientIP string, endpoints []string) string {
 	if len(endpoints) == 0 {
 		return p.localProxyAddr
 	}
@@ -992,9 +999,9 @@ func (p *SNIProxy) selectStickyEndpoint(clientAddr string, endpoints []string) s
 		return endpoints[0]
 	}
 
-	// Use FNV hash for consistent selection based on client address
+	// Use FNV hash for consistent selection based on client IP
 	hash := fnv.New32a()
-	hash.Write([]byte(clientAddr))
+	hash.Write([]byte(clientIP))
 	index := hash.Sum32() % uint32(len(endpoints))
 
 	return endpoints[index]
